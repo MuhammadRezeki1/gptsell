@@ -1,0 +1,12 @@
+.env
+.htpasswd
+.admin-credentials
+.git/
+*.zip
+*.session*
+__pycache__/
+.pytest_cache/
+tests/
+public/
+*.md
+DATABASE.sql

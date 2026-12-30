@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101014">
+  <title>StokSeller AI · Operations</title>
+  <link rel="icon" type="image/png" href="/logo-mark.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head"><div class="brand" role="img" aria-label="StokSeller AI"><img class="brand-mark" src="/logo-mark.png" alt="" width="48" height="48"><span class="brand-copy" aria-hidden="true"><strong>StokSeller <em>AI</em></strong><small>GPT operations</small></span></div><button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-controls="sidebar-nav" aria-expanded="true" aria-label="Ciutkan sidebar" title="Ciutkan sidebar"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg></button></div>
+      <div class="side-label">WORKSPACE</div>
+      <nav id="sidebar-nav" aria-label="Navigasi utama">
+        <button class="nav active" data-view="overview" aria-label="Overview" title="Overview"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg><span class="nav-label">Overview</span></button>
+        <button class="nav" data-view="inventory" aria-label="Inventory" title="Inventory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18v12H3zM3 8l3-5h12l3 5M3 12h18"></path></svg><span class="nav-label">Inventory</span></button>
+        <button class="nav" data-view="alerts" aria-label="Alerts" title="Alerts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"></path></svg><span class="nav-label">Alerts</span></button>
+        <button class="nav" data-view="sync" aria-label="Sync history" title="Sync history"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 7v5l3 2"></path></svg><span class="nav-label">Sync history</span></button>
+        <button class="nav" data-view="telegram" aria-label="Telegram sessions" title="Telegram sessions"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10l7 3 3 7 8-17ZM10 13l5-5"></path></svg><span class="nav-label">Telegram sessions</span></button>
+        <button class="nav" data-view="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M9 4v6M15 14v6"></path><circle cx="9" cy="7" r="2"></circle><circle cx="15" cy="17" r="2"></circle></svg><span class="nav-label">Settings</span></button>
+      </nav>
+      <div class="side-foot" title="Monitor only · Checkout nonaktif"><span class="status-dot"></span><span class="side-foot-copy">Monitor only<br><small>Checkout nonaktif</small></span></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><div><div class="eyebrow">OPERATIONS CENTER</div><h1 id="page-title">Overview</h1></div><div class="top-actions"><span id="mode-pill" class="pill">Memuat...</span><button id="refresh" class="button secondary">↻ &nbsp;Refresh</button></div></header>
+      <div id="error" class="error hidden" role="alert"></div>
+
+      <section id="overview" class="view">
+        <div class="welcome"><div><div class="eyebrow">INVENTORY INTELLIGENCE</div><h2>Semua stok, satu tampilan.</h2><p>Ringkasan observasi produk GPT. Data supplier adalah snapshot, bukan ketersediaan real time.</p></div><div class="welcome-icon">↗</div></div>
+        <div class="metrics">
+          <article class="metric"><span>Stok valid &amp; segar</span><strong id="metric-stock">—</strong><small>Unit terverifikasi</small></article>
+          <article class="metric"><span>Varian tersedia</span><strong id="metric-available">—</strong><small>Snapshot ≤ 10 menit</small></article>
+          <article class="metric"><span>Sold out</span><strong id="metric-soldout">—</strong><small>Stok eksplisit 0</small></article>
+          <article class="metric"><span>Stale / unknown</span><strong id="metric-stale">—</strong><small>Tidak dihitung sebagai stok</small></article>
+        </div>
+        <div class="split"><article class="panel"><div class="panel-head"><div><h3>Kesehatan sinkronisasi</h3><p>Run terakhir dan status sumber</p></div><span class="panel-icon">◷</span></div><div id="sync-summary" class="empty-line">Belum ada run.</div></article><article class="panel"><div class="panel-head"><div><h3>Restock terbaru</h3><p>Transisi valid dari 0 ke positif</p></div><span class="panel-icon">↗</span></div><div id="alert-summary" class="empty-line">Belum ada alert.</div></article></div>
+        <article class="panel"><div class="panel-head"><div><h3>Ringkasan inventaris</h3><p>Harga supplier adalah informasi internal</p></div><button class="link-button" data-go="inventory">Lihat semua →</button></div><div id="overview-table"></div><nav id="overview-pagination" class="pagination" aria-label="Halaman inventaris Overview"></nav></article>
+      </section>
+
+      <section id="inventory" class="view hidden"><div class="section-heading"><div><h2>Inventory</h2><p>Produk baru selalu berstatus pending sampai ditinjau.</p></div><input id="search" class="input search" placeholder="Cari nama produk..." aria-label="Cari produk"></div><article class="panel"><div id="inventory-table"></div><nav id="inventory-pagination" class="pagination" aria-label="Halaman produk"></nav></article><article id="product-detail" class="panel hidden"></article></section>
+
+      <section id="alerts" class="view hidden"><div class="section-heading"><div><h2>Alerts</h2><p>Restock dicatat sekali per transisi terverifikasi.</p></div></div><article class="panel"><div id="alerts-table"></div></article></section>
+
+      <section id="sync" class="view hidden"><div class="section-heading"><div><h2>Sync history</h2><p>Riwayat impor atau pembacaan katalog yang disetujui.</p></div></div><article class="panel"><div id="runs-table"></div><nav id="runs-pagination" class="pagination" aria-label="Halaman Sync history"></nav></article></section>
+
+      <section id="telegram" class="view hidden">
+        <div class="section-heading"><div><h2>Telegram sessions</h2><p>Hubungkan akun Telegram Anda dengan QR, lalu kelola sesi yang tersimpan.</p></div></div>
+        <article class="panel note"><h3>Dua koneksi Telegram</h3><p>QR di bawah menghubungkan akun untuk membaca supplier. Bot StockHub memakai token @BotFather dan layanan terpisah. Stok diperbarui oleh collector saat sumber aktif. Admin dapat melihat hasil collect lewat /preview, /stock, atau preview /catalog di bot; produk PENDING belum muncul di /catalog pelanggan sampai ditinjau di Inventory.</p></article>
+        <div class="split">
+          <article class="panel"><div class="panel-head"><div><h3>Hubungkan akun</h3><p>Scan lewat Telegram di ponsel: Settings → Devices → Link Desktop Device.</p></div><span class="panel-icon">◎</span></div>
+            <form id="telegram-create-form" class="form"><label>Nama sesi<input class="input" name="label" required minlength="2" maxlength="80" placeholder="Akun admin utama"></label><button class="button" type="submit">Buat QR pairing</button></form>
+            <p class="telegram-help">QR bersifat sementara. Gunakan hanya di dashboard lokal atau koneksi HTTPS pribadi.</p>
+          </article>
+          <article class="panel"><div class="panel-head"><div><h3>Pairing aktif</h3><p id="telegram-pair-hint">Belum ada QR aktif.</p></div></div><div id="telegram-pair"></div></article>
+        </div>
+        <article class="panel"><div class="panel-head"><div><h3>Sesi tersimpan</h3><p>Pilih satu sesi aktif. Hapus akan mencabut login di Telegram.</p></div></div><label class="telegram-username">Username bot supplier untuk uji read-only<input id="telegram-supplier-username" class="input" placeholder="@nama_bot" pattern="@?[A-Za-z0-9_]{5,32}" autocomplete="off"></label><div id="telegram-list"></div><div id="telegram-check-result" class="telegram-check-result hidden" role="status"></div></article>
+      </section>
+
+      <section id="settings" class="view hidden"><div class="section-heading"><div><h2>Settings</h2><p>Konfigurasi sumber dan impor metadata yang telah diverifikasi.</p></div></div><div class="split"><article class="panel"><div class="panel-head"><div><h3>Tambah supplier</h3><p>Masukkan peer ID yang sudah Anda verifikasi.</p></div></div><form id="supplier-form" class="form"><label>Nama supplier<input class="input" name="display_name" required minlength="2" maxlength="100"></label><label>Telegram peer ID<input class="input" name="telegram_peer_id" type="number" required></label><label class="check"><input type="checkbox" name="permission_confirmed"> Saya sudah mendapat izin tertulis untuk membaca metadata katalog.</label><button class="button" type="submit">Simpan supplier</button></form></article><article class="panel"><div class="panel-head"><div><h3>Impor observasi</h3><p>Masukkan detail dari sumber yang diizinkan.</p></div></div><form id="import-form" class="form"><label>Supplier<select class="input" name="supplier_id" id="supplier-select" required></select></label><label>Source key<input class="input" name="source_key" required pattern="[A-Za-z0-9_-]{2,80}"></label><label>Nama produk<input class="input" name="source_name" required></label><label>Detail katalog<textarea class="input" name="detail_text" rows="5" required></textarea></label><button class="button" type="submit">Simpan snapshot</button></form></article></div><article class="panel"><div class="panel-head"><div><h3>Supplier terdaftar</h3><p>Status izin dan aktivasi sumber.</p></div></div><div id="supplier-list"></div></article></section>
+      <footer>StokSeller AI · Dashboard administrasi · Waktu ditampilkan dalam WIB</footer>
+    </main>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

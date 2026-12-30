@@ -1,0 +1,25 @@
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$envPath = Join-Path $root '.env'
+$authPath = Join-Path $root '.htpasswd'
+$credPath = Join-Path $root '.admin-credentials'
+if ((Test-Path $envPath) -or (Test-Path $authPath) -or (Test-Path $credPath)) {
+    Write-Host 'Local credentials already exist; leaving them unchanged.'
+    exit 0
+}
+$dbBytes = New-Object byte[] 24
+$adminBytes = New-Object byte[] 24
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($dbBytes)
+$rng.GetBytes($adminBytes)
+$rng.Dispose()
+$dbPassword = [Convert]::ToBase64String($dbBytes).TrimEnd('=').Replace('+','-').Replace('/','_')
+$adminPassword = [Convert]::ToBase64String($adminBytes).TrimEnd('=').Replace('+','-').Replace('/','_')
+$shaProvider = [System.Security.Cryptography.SHA1]::Create()
+$sha = $shaProvider.ComputeHash([Text.Encoding]::UTF8.GetBytes($adminPassword))
+$shaProvider.Dispose()
+$hash = [Convert]::ToBase64String($sha)
+[IO.File]::WriteAllText($envPath, "POSTGRES_PASSWORD=$dbPassword`nAPP_ENV=development`nPUBLIC_PORT=8097`nSYNC_STALE_SECONDS=600`nTELEGRAM_API_ID=`nTELEGRAM_API_HASH=`nTELEGRAM_EXPECTED_OWNER_ID=`nTELEGRAM_SUPPLIER_PEER_ID=`nTELEGRAM_SUPPLIER_NAME=`nTELEGRAM_ALLOWED_MENU_LABELS=`nSUPPLIER_PERMISSION_CONFIRMED=false`nSYNC_ENABLED=false`nSYNC_INTERVAL_SECONDS=300`n")
+[IO.File]::WriteAllText($authPath, "admin:{SHA}$hash`n")
+[IO.File]::WriteAllText($credPath, "Username: admin`nPassword: $adminPassword`nURL: http://localhost:8097`n")
+Write-Host "Created .env, .htpasswd, and .admin-credentials in $root"

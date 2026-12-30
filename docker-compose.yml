@@ -1,0 +1,119 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: stockhub
+      POSTGRES_USER: stockhub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-local.ps1 first}
+    volumes:
+      - stockhub_db:/var/lib/postgresql/data
+      - ./DATABASE.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stockhub -d stockhub"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://stockhub:${POSTGRES_PASSWORD}@db:5432/stockhub
+      APP_ENV: ${APP_ENV:-development}
+      SYNC_STALE_SECONDS: ${SYNC_STALE_SECONDS:-600}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_EXPECTED_OWNER_ID: ${TELEGRAM_EXPECTED_OWNER_ID:-}
+      TELEGRAM_SUPPLIER_PEER_ID: ${TELEGRAM_SUPPLIER_PEER_ID:-}
+      TELEGRAM_ALLOWED_MENU_LABELS: ${TELEGRAM_ALLOWED_MENU_LABELS:-}
+      TELEGRAM_PRODUCTS_MENU_TEXT: ${TELEGRAM_PRODUCTS_MENU_TEXT:-}
+      SUPPLIER_PERMISSION_CONFIRMED: ${SUPPLIER_PERMISSION_CONFIRMED:-false}
+      TELEGRAM_SESSIONS_DIR: /secure/sessions
+    volumes:
+      - telegram_session:/secure
+    depends_on:
+      db:
+        condition: service_healthy
+      collector-storage:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "127.0.0.1:${PUBLIC_PORT:-8097}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./public:/usr/share/nginx/html:ro
+      - ./.htpasswd:/etc/nginx/.htpasswd:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  collector-storage:
+    image: alpine:3.20
+    volumes:
+      - telegram_session:/secure
+    command: ["sh", "-c", "chown 65532:65532 /secure && chmod 700 /secure"]
+
+  collector:
+    profiles: ["telegram"]
+    build:
+      context: .
+      dockerfile: Dockerfile.collector
+    command: ["python", "-m", "app.collector.worker"]
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_EXPECTED_OWNER_ID: ${TELEGRAM_EXPECTED_OWNER_ID:-}
+      TELEGRAM_SUPPLIER_PEER_ID: ${TELEGRAM_SUPPLIER_PEER_ID:-}
+      TELEGRAM_SUPPLIER_USERNAME: ${TELEGRAM_SUPPLIER_USERNAME:-}
+      TELEGRAM_SUPPLIER_NAME: ${TELEGRAM_SUPPLIER_NAME:-}
+      TELEGRAM_ALLOWED_MENU_LABELS: ${TELEGRAM_ALLOWED_MENU_LABELS:-}
+      TELEGRAM_PRODUCTS_MENU_TEXT: ${TELEGRAM_PRODUCTS_MENU_TEXT:-}
+      TELEGRAM_COLLECTOR_SESSION_PATH: /secure/telegram.session
+      TELEGRAM_SESSIONS_DIR: /secure/sessions
+      SUPPLIER_PERMISSION_CONFIRMED: ${SUPPLIER_PERMISSION_CONFIRMED:-false}
+      SYNC_ENABLED: ${SYNC_ENABLED:-false}
+      SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-300}
+      SYNC_MAX_DETAILS: ${SYNC_MAX_DETAILS:-20}
+      STOCKHUB_API_URL: http://api:8000
+    volumes:
+      - telegram_session:/secure
+    depends_on:
+      collector-storage:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
+  bot:
+    profiles: ["bot"]
+    build: .
+    command: ["python", "-m", "app.bot.main"]
+    environment:
+      DATABASE_URL: postgresql://stockhub:${POSTGRES_PASSWORD}@db:5432/stockhub
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:-}
+      SYNC_STALE_SECONDS: ${SYNC_STALE_SECONDS:-600}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+
+volumes:
+  stockhub_db:
+  telegram_session:
