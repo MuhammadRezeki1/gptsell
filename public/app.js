@@ -2,8 +2,13 @@ const state = {overview:null, overviewProducts:[], overviewPage:1,
   overviewMeta:{page:1,page_size:5,total:0,total_pages:1}, products:[], inventoryPage:1,
   inventoryMeta:{page:1,page_size:10,total:0,total_pages:1},
   alerts:[], runs:[], runsPage:1, runsMeta:{page:1,page_size:10,total:0,total_pages:1},
+  requests:[], requestsPage:1, requestsMeta:{page:1,page_size:10,total:0,total_pages:1},
+  stockHistory:[], historyProductId:null, historyPage:1,
+  historyMeta:{page:1,page_size:5,total:0,total_pages:1},
+  qris:{configured:false}, selectedRequestId:null, selectedRequest:null, transactionNotice:'',
   suppliers:[], telegramSessions:[]};
 const $ = (id) => document.getElementById(id);
+const deliveryDrafts = new Map();
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date = (value) => value ? new Intl.DateTimeFormat('id-ID', {timeZone:'Asia/Jakarta', dateStyle:'medium', timeStyle:'short'}).format(new Date(value)) + ' WIB' : '—';
 const num = (value) => new Intl.NumberFormat('id-ID').format(value ?? 0);
@@ -19,6 +24,49 @@ async function api(path, options={}) {
   return response.status===204 ? null : response.json();
 }
 function error(message='') { $('error').textContent=message; $('error').classList.toggle('hidden', !message); }
+function askAction({badge='Konfirmasi',title,message,confirmLabel='Lanjutkan',tone='primary',fieldLabel='',fieldValue='',multiline=false,maxLength=500,minLength=1}) {
+  return new Promise(resolve=>{
+    const dialog=$('action-dialog');
+    const field=fieldLabel?(multiline?$('action-dialog-textarea'):$('action-dialog-input')):null;
+    dialog.dataset.tone=tone;
+    dialog.returnValue='';
+    $('action-dialog-badge').textContent=badge;
+    $('action-dialog-title').textContent=title;
+    $('action-dialog-message').textContent=message;
+    $('action-dialog-confirm').textContent=confirmLabel;
+    $('action-dialog-field').classList.toggle('hidden',!field);
+    $('action-dialog-input').classList.toggle('hidden',field!==$('action-dialog-input'));
+    $('action-dialog-textarea').classList.toggle('hidden',field!==$('action-dialog-textarea'));
+    const validation=$('action-dialog-validation');
+    validation.classList.add('hidden');
+    if(field){
+      $('action-dialog-field-label').textContent=fieldLabel;
+      field.value=fieldValue;
+      field.required=true;
+      field.minLength=minLength;
+      field.maxLength=maxLength;
+      field.oninput=()=>validation.classList.add('hidden');
+    }
+    const close=()=>dialog.close('cancel');
+    $('action-dialog-close').onclick=close;
+    $('action-dialog-cancel').onclick=close;
+    $('action-dialog-confirm').onclick=()=>{
+      if(field){
+        field.value=field.value.trim();
+        if(field.value.length<minLength||field.value.length>maxLength){
+          validation.textContent=`Isi ${minLength}–${maxLength} karakter.`;
+          validation.classList.remove('hidden');
+          field.focus();
+          return;
+        }
+      }
+      dialog.close('confirm');
+    };
+    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'?{value:field?.value||''}:null),{once:true});
+    dialog.showModal();
+    (field||$('action-dialog-cancel')).focus();
+  });
+}
 function table(headers, rows, empty) {
   if (!rows.length) return `<div class="empty-line">${esc(empty)}</div>`;
   return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
@@ -59,9 +107,60 @@ function renderRuns() {
   $('runs-table').innerHTML=table(['Supplier','Mulai','Selesai','Dibaca','Status','Kode'],state.runs.map(r=>`<tr><td><strong>${esc(r.supplier)}</strong></td><td>${date(r.started_at)}</td><td>${date(r.ended_at)}</td><td>${num(r.parsed_count)}</td><td>${badge(r.status,r.status==='SUCCESS'?'good':'warn')}</td><td>${esc(r.error_code||'—')}</td></tr>`),'Belum ada riwayat.');
   $('runs-pagination').innerHTML=paginationHtml(state.runsMeta,'runs','run');
 }
+function renderStockHistory() {
+  if(!$('stock-history-table'))return;
+  $('stock-history-table').innerHTML=table(['Waktu','Stok','IDR','USD','Status'],
+    state.stockHistory.map(h=>`<tr><td>${date(h.observed_at)}</td><td>${h.quantity==null?'—':num(h.quantity)}</td><td>${money(h.price_idr)}</td><td>${h.price_usd==null?'—':'$'+esc(h.price_usd)}</td><td>${badge(h.availability,h.availability==='AVAILABLE'?'good':h.availability==='SOLD_OUT'?'bad':'warn')}</td></tr>`),
+    'Belum ada riwayat.');
+  $('history-pagination').innerHTML=paginationHtml(state.historyMeta,'history','snapshot');
+}
+function requestStatus(r) {
+  if(r.fulfilled_at)return badge('Detail terkirim','good');
+  const labels={QUOTED:'Menunggu QRIS',WAITING_PAYMENT:'Menunggu bayar',PAYMENT_REVIEW:'Menunggu proses',REJECTED:'Bukti ditolak',PAID:'Menunggu detail',CANCELLED:'Dibatalkan'};
+  return badge(labels[r.status]||r.status,r.status==='REJECTED'?'bad':r.status==='PAYMENT_REVIEW'||r.status==='PAID'?'warn':'neutral');
+}
+function requestProof(r) {
+  if(!r.proof_received_at)return '<p class="request-muted">Bukti pembayaran belum dikirim.</p>';
+  if(!r.proof_media_type)return '<p class="request-muted">Bukti lama ada di Telegram admin. Pembeli dapat mengirim ulang agar tampil di sini.</p>';
+  const url=`/v1/admin/purchase-requests/${esc(r.id)}/proof`;
+  if(r.proof_media_type==='application/pdf')return `<a class="request-proof-open" href="${url}" target="_blank" rel="noopener">Buka PDF bukti ↗</a>`;
+  return `<a class="request-proof-open" href="${url}" target="_blank" rel="noopener"><span class="request-proof-frame"><img src="${url}" alt="Bukti transfer #${esc(r.id.slice(0,8))}" loading="lazy"></span><span>Buka gambar ukuran penuh ↗</span></a>`;
+}
+function requestAction(r) {
+  if(r.status==='REJECTED')return `<p class="request-muted">Ditolak ${date(r.rejected_at)}.<br>Alasan: ${esc(r.rejection_reason||'Bukti tidak sesuai')}. Menunggu pembeli mengirim ulang.</p>`;
+  if(r.fulfilled_at)return `<p class="request-muted">Deskripsi dan kredensial terkirim ke buyer ${esc(r.telegram_user_id)} pada ${date(r.fulfilled_at)}.</p>`;
+  if(r.status!=='PAYMENT_REVIEW'&&r.status!=='PAID')return '<p class="request-muted">Menunggu bukti pembayaran.</p>';
+  const draft=deliveryDrafts.get(r.id)||'';
+  return `<form data-fulfill="${esc(r.id)}" class="request-fulfill-form">
+    <label>Deskripsi dan kredensial untuk ${num(r.quantity)} unit<textarea class="input" name="credentials" rows="7" maxlength="3000" required autocomplete="off" spellcheck="false" placeholder="Tulis panduan penggunaan dan seluruh akun, API key, atau detail akses untuk setiap unit">${esc(draft)}</textarea></label>
+    <div class="request-actions"><button class="button" type="submit">${r.status==='PAYMENT_REVIEW'?'ACC & kirim ke pembeli':'Kirim kredensial'}</button>${r.status==='PAYMENT_REVIEW'?`<button class="button reject-button" type="button" data-reject="${esc(r.id)}">Tolak bukti</button>`:''}</div>
+    <small>ACC hanya setelah dana ${money(r.total_idr)} masuk. Seluruh isi kolom ini dikirim ke buyer ${esc(r.telegram_user_id)}.</small>
+  </form>`;
+}
+function renderTransactions() {
+  $('qris-status').innerHTML=state.qris.configured?
+    `<div class="qr-box"><img src="/v1/admin/qris/image?updated=${encodeURIComponent(state.qris.uploaded_at)}" alt="QRIS pembayaran aktif"></div><p>QRIS aktif sejak ${date(state.qris.uploaded_at)}.</p>`:
+    'QRIS belum diunggah. Tombol bayar belum tampil untuk pembeli.';
+  $('transaction-notice').textContent=state.transactionNotice;
+  $('transaction-notice').classList.toggle('hidden',!state.transactionNotice);
+  $('requests-table').innerHTML=state.requests.length?`<div class="transaction-list">${state.requests.map(r=>`
+    <article class="transaction-row"><h4>${esc(r.product_name)}</h4><div class="transaction-row-actions">${requestStatus(r)}<button class="button secondary" type="button" data-transaction-detail="${esc(r.id)}">Lihat detail</button></div></article>`).join('')}</div>`:'<div class="empty-line">Belum ada transaksi.</div>';
+  $('requests-pagination').innerHTML=paginationHtml(state.requestsMeta,'requests','transaksi');
+}
+function renderTransactionDetail() {
+  const r=state.selectedRequest;
+  if(!r){$('transaction-detail-content').innerHTML='<div class="empty-line">Memuat detail transaksi...</div>';return}
+  $('transaction-detail-content').innerHTML=`<article class="request-card transaction-detail-card">
+    <div class="request-card-head"><div><small>${date(r.created_at)} · #${esc(r.id.slice(0,8))}</small><h4>${esc(r.product_name)}</h4></div>${requestStatus(r)}</div>
+    <div class="request-facts"><div><span>Buyer ID</span><strong>${esc(r.telegram_user_id)}</strong></div><div><span>Jumlah</span><strong>${num(r.quantity)} unit</strong></div><div><span>Harga/unit</span><strong>${money(r.unit_price_idr)}</strong></div><div><span>Total</span><strong>${money(r.total_idr)}</strong></div></div>
+    <div class="request-description"><strong>Deskripsi produk yang dibeli</strong><p>${esc(r.product_description||'Deskripsi belum tersedia')}</p></div>
+    <div class="request-workflow"><section class="request-proof"><h5>Bukti pembayaran</h5><small>${date(r.proof_received_at)}</small>${requestProof(r)}</section><section class="request-review"><h5>Verifikasi & pengiriman</h5>${requestAction(r)}</section></div><p class="request-feedback hidden" role="alert"></p>
+  </article>`;
+}
 function render() {
   const o=state.overview;
   $('mode-pill').textContent=o.mode==='development'?'● Mode pengembangan':'● Produksi';
+  $('checkout-status').textContent=state.qris.configured?'QRIS aktif':'QRIS belum diunggah';
   $('metric-stock').textContent=num(o.known_fresh_stock);
   $('metric-available').textContent=num(o.available_variants);
   $('metric-soldout').textContent=num(o.sold_out_variants);
@@ -72,6 +171,8 @@ function render() {
   renderInventory();
   $('alerts-table').innerHTML=table(['Produk','Supplier','Perubahan','Waktu','Status'],state.alerts.map(a=>`<tr><td><strong>${esc(a.source_name)}</strong></td><td>${esc(a.supplier)}</td><td>${badge(`${a.old_qty} → ${a.new_qty}`,'good')}</td><td>${date(a.created_at)}</td><td>${badge(a.delivery_state,'neutral')}</td></tr>`),'Belum ada restock terverifikasi.');
   renderRuns();
+  renderTransactions();
+  if(state.selectedRequestId)renderTransactionDetail();
   $('supplier-select').innerHTML='<option value="">Pilih supplier</option>'+state.suppliers.filter(s=>s.permission_confirmed).map(s=>`<option value="${esc(s.id)}">${esc(s.display_name)}</option>`).join('');
   $('supplier-list').innerHTML=table(['Supplier','Peer ID','Izin','Sumber','Aksi'],state.suppliers.map(s=>`<tr><td><strong>${esc(s.display_name)}</strong></td><td>${esc(s.telegram_peer_id)}</td><td>${badge(s.permission_confirmed?'Dikonfirmasi':'Belum',s.permission_confirmed?'good':'warn')}</td><td>${badge(s.enabled?'Aktif':'Nonaktif',s.enabled?'good':'neutral')}</td><td>${s.permission_confirmed?`<button class="link-button" data-supplier-toggle="${esc(s.id)}">${s.enabled?'Nonaktifkan':'Aktifkan'}</button>`:'—'}</td></tr>`),'Belum ada supplier.');
   renderTelegram();
@@ -100,6 +201,10 @@ async function refreshTelegram() {
 let inventoryRequest=0;
 let overviewRequest=0;
 let runsRequest=0;
+let requestsRequest=0;
+let historyRequest=0;
+let detailRequest=0;
+let transactionDetailRequest=0;
 async function loadOverviewProducts(renderAfter=true) {
   const requestId=++overviewRequest;
   const result=await api(`/v1/admin/products?page=${state.overviewPage}&page_size=5`);
@@ -128,14 +233,41 @@ async function loadRuns(renderAfter=true) {
   state.runsMeta=result;
   if(renderAfter)renderRuns();
 }
+async function loadRequests(renderAfter=true) {
+  const requestId=++requestsRequest;
+  const result=await api(`/v1/admin/purchase-requests?page=${state.requestsPage}&page_size=10`);
+  if(requestId!==requestsRequest)return;
+  state.requests=result.items;state.requestsPage=result.page;state.requestsMeta=result;
+  if(renderAfter)renderTransactions();
+}
+async function loadTransactionDetail(id) {
+  const requestId=++transactionDetailRequest;
+  const result=await api(`/v1/admin/purchase-requests/${encodeURIComponent(id)}`);
+  if(requestId!==transactionDetailRequest||state.selectedRequestId!==id)return;
+  state.selectedRequest=result;
+  renderTransactionDetail();
+}
+async function loadStockHistory(renderAfter=true) {
+  const requestId=++historyRequest;
+  const productId=state.historyProductId;
+  if(!productId)return;
+  const result=await api(`/v1/admin/products/${productId}/history?page=${state.historyPage}&page_size=5`);
+  if(requestId!==historyRequest||productId!==state.historyProductId)return;
+  state.stockHistory=result.items;
+  state.historyPage=result.page;
+  state.historyMeta=result;
+  if(renderAfter)renderStockHistory();
+}
 async function refresh() {
   error();
   try {
-    [state.overview,state.alerts,state.suppliers] = await Promise.all([
-      api('/v1/admin/overview'),api('/v1/admin/alerts'),api('/v1/admin/suppliers'),
-      loadOverviewProducts(false),loadInventory(false),loadRuns(false)]);
+    [state.overview,state.alerts,state.suppliers,state.qris] = await Promise.all([
+      api('/v1/admin/overview'),api('/v1/admin/alerts'),api('/v1/admin/suppliers'),api('/v1/admin/qris'),
+      loadOverviewProducts(false),loadInventory(false),loadRuns(false),
+      loadRequests(false)]);
     render();
     updateOpenProductDetail();
+    if(state.selectedRequestId)await loadTransactionDetail(state.selectedRequestId);
     await refreshTelegram();
     lastRefreshAt=Date.now();
   } catch(e) {error('Gagal memuat data: '+e.message)}
@@ -152,12 +284,43 @@ function updateOpenProductDetail() {
   $('detail-description').textContent=product.description||'Belum tersedia dari detail supplier.';
   $('detail-description-date').textContent='Terakhir dibaca: '+date(product.description_verified_at);
 }
-function show(view) {
+function show(view, path=`#${view}`, push=false, writeHistory=true) {
+  if(view!=='transaction-detail'){
+    state.selectedRequestId=null;
+    state.selectedRequest=null;
+    transactionDetailRequest++;
+  }
   document.querySelectorAll('.view').forEach(el=>el.classList.toggle('hidden',el.id!==view));
-  document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===view));
-  $('page-title').textContent=({overview:'Overview',inventory:'Inventory',alerts:'Alerts',sync:'Sync history',telegram:'Telegram sessions',settings:'Settings'})[view];
-  history.replaceState(null,'','#'+view);
+  document.querySelectorAll('.nav').forEach(el=>el.classList.toggle('active',el.dataset.view===(view==='transaction-detail'?'transactions':view)));
+  $('page-title').textContent=({overview:'Overview',inventory:'Inventory',alerts:'Alerts',sync:'Sync history',transactions:'Riwayat transaksi','transaction-detail':'Detail transaksi',telegram:'Telegram sessions',settings:'Settings'})[view];
+  if(writeHistory)history[push?'pushState':'replaceState'](null,'',path);
 }
+function openTransactionDetail(id, push=true, writeHistory=true) {
+  state.transactionNotice='';
+  state.selectedRequestId=id;
+  state.selectedRequest=state.requests.find(r=>r.id===id)||null;
+  renderTransactionDetail();
+  show('transaction-detail',`#transaction-detail/${id}`,push,writeHistory);
+  window.scrollTo(0,0);
+  loadTransactionDetail(id).catch(e=>{
+    if(state.selectedRequestId===id){
+      $('transaction-detail-content').innerHTML=`<div class="error" role="alert">Gagal memuat detail transaksi: ${esc(e.message)}</div>`;
+    }
+  });
+}
+function returnToTransactions(notice='') {
+  if(notice)state.transactionNotice=notice;
+  show('transactions');
+  renderTransactions();
+  window.scrollTo(0,0);
+}
+function routeFromHash() {
+  const match=location.hash.match(/^#transaction-detail\/([0-9a-fA-F-]{36})$/);
+  if(match){openTransactionDetail(match[1],false,false);return}
+  const view=location.hash.slice(1);
+  show(['overview','inventory','alerts','sync','transactions','telegram','settings'].includes(view)?view:'overview',location.hash,false,false);
+}
+window.addEventListener('popstate',routeFromHash);
 const sidebarToggle=$('sidebar-toggle');
 function setSidebarVisible(visible, persist=true) {
   $('sidebar').classList.toggle('collapsed',!visible);
@@ -175,7 +338,84 @@ document.querySelectorAll('[data-view]').forEach(button=>button.addEventListener
   if(matchMedia('(max-width:760px)').matches){setSidebarVisible(false);sidebarToggle.focus()}
 }));
 document.querySelectorAll('[data-go]').forEach(button=>button.addEventListener('click',()=>show(button.dataset.go)));
+document.addEventListener('click',event=>{
+  const detail=event.target.closest('[data-transaction-detail]');
+  if(detail){openTransactionDetail(detail.dataset.transactionDetail);return}
+  if(event.target.closest('[data-transaction-back]'))returnToTransactions();
+});
 $('refresh').addEventListener('click',refresh);
+$('qris-upload-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const file=$('qris-file').files[0];
+  if(!file)return;
+  if(!['image/png','image/jpeg'].includes(file.type)||file.size>1000000){error('Pilih PNG/JPG maksimal 1 MB.');return}
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  let binary='';
+  for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.slice(i,i+32768));
+  try {
+    state.qris=await api('/v1/admin/qris',{method:'POST',body:JSON.stringify({media_type:file.type,image_base64:btoa(binary)})});
+    event.target.reset();renderTransactions();error('');
+  } catch(e){error(e.message)}
+});
+document.addEventListener('input',event=>{
+  if(event.target.matches('form[data-fulfill] textarea')){
+    const form=event.target.closest('form');
+    deliveryDrafts.set(form.dataset.fulfill,event.target.value);
+  }
+});
+async function finishTransaction(id, updates, notice) {
+  state.requests=state.requests.map(r=>r.id===id?{...r,...updates}:r);
+  try {await loadRequests(false);error('')}
+  catch(e){error('Transaksi berhasil diproses, tetapi daftar gagal diperbarui: '+e.message)}
+  returnToTransactions(notice);
+}
+document.addEventListener('click',async event=>{
+  const button=event.target.closest('[data-reject]');
+  if(!button)return;
+  const item=state.selectedRequest?.id===button.dataset.reject?state.selectedRequest:null;
+  if(!item)return;
+  const decision=await askAction({badge:'Verifikasi pembayaran',title:'Tolak bukti transfer?',
+    message:`Pesanan #${item.id.slice(0,8)} senilai ${money(item.total_idr)} akan ditolak. Alasan berikut dikirim ke pembeli ${item.telegram_user_id}.`,
+    confirmLabel:'Tolak & beri tahu pembeli',tone:'danger',fieldLabel:'Alasan penolakan',
+    fieldValue:'Bukti pembayaran tidak sesuai. Mohon kirim ulang bukti transfer yang benar.',multiline:true,maxLength:500});
+  if(!decision)return;
+  const reason=decision.value;
+  button.disabled=true;
+  try{
+    await api(`/v1/admin/purchase-requests/${item.id}/reject`,{method:'POST',body:JSON.stringify({reason})});
+    deliveryDrafts.delete(item.id);
+    await finishTransaction(item.id,{status:'REJECTED',rejection_reason:reason,rejected_at:new Date().toISOString()},
+      `Bukti untuk ${item.product_name} ditolak. Pembeli telah diberi tahu.`);
+  }catch(e){
+    const feedback=button.closest('.request-card').querySelector('.request-feedback');
+    feedback.textContent=e.message;feedback.classList.remove('hidden');button.disabled=false;
+  }
+});
+document.addEventListener('submit',async event=>{
+  const form=event.target.closest('[data-fulfill]');
+  if(!form)return;
+  event.preventDefault();
+  const item=state.selectedRequest?.id===form.dataset.fulfill?state.selectedRequest:null;
+  if(!item)return;
+  const data=new FormData(form);
+  const credentials=data.get('credentials').trim();
+  if(!credentials){error('Isi detail atau kredensial produk terlebih dahulu.');return}
+  const decision=await askAction({badge:'Verifikasi pembayaran',title:'ACC & kirim ke pembeli?',
+    message:`Pastikan dana ${money(item.total_idr)} sudah masuk. Deskripsi dan kredensial untuk ${item.quantity} unit ${item.product_name} akan dikirim ke pembeli ${item.telegram_user_id}.`,
+    confirmLabel:'Ya, ACC & kirim'});
+  if(!decision)return;
+  const button=form.querySelector('button[type="submit"]');
+  button.disabled=true;
+  try {
+    await api(`/v1/admin/purchase-requests/${item.id}/approve-and-deliver`,{method:'POST',body:JSON.stringify({credentials})});
+    deliveryDrafts.delete(item.id);
+    await finishTransaction(item.id,{status:'PAID',fulfilled_at:new Date().toISOString()},
+      `${item.product_name} berhasil di-ACC. Deskripsi dan kredensial sudah dikirim ke pembeli.`);
+  } catch(e){
+    const feedback=form.closest('.request-card').querySelector('.request-feedback');
+    feedback.textContent=e.message;feedback.classList.remove('hidden');button.disabled=false;
+  }
+});
 let searchTimer;
 $('search').addEventListener('input',()=>{
   inventoryRequest++;
@@ -185,12 +425,14 @@ $('search').addEventListener('input',()=>{
   searchTimer=setTimeout(()=>loadInventory().catch(e=>error('Gagal mencari produk: '+e.message)),300);
 });
 document.addEventListener('click',async event=>{
-  const button=event.target.closest('[data-inventory-page], [data-overview-page], [data-runs-page]');
+  const button=event.target.closest('[data-inventory-page], [data-overview-page], [data-runs-page], [data-requests-page], [data-history-page]');
   if(!button||button.disabled)return;
-  const view=button.hasAttribute('data-overview-page')?'overview':button.hasAttribute('data-runs-page')?'runs':'inventory';
+  const view=['overview','runs','requests','history'].find(name=>button.hasAttribute(`data-${name}-page`))||'inventory';
   const config={overview:{pageKey:'overviewPage',load:loadOverviewProducts,render:renderOverviewProducts},
     inventory:{pageKey:'inventoryPage',load:loadInventory,render:renderInventory},
-    runs:{pageKey:'runsPage',load:loadRuns,render:renderRuns}}[view];
+    runs:{pageKey:'runsPage',load:loadRuns,render:renderRuns},
+    requests:{pageKey:'requestsPage',load:loadRequests,render:renderTransactions},
+    history:{pageKey:'historyPage',load:loadStockHistory,render:renderStockHistory}}[view];
   const page=Number(button.getAttribute(`data-${view}-page`));
   if(!Number.isSafeInteger(page)||page<1||page===state[config.pageKey])return;
   const previousPage=state[config.pageKey];
@@ -250,9 +492,10 @@ document.addEventListener('click',async event=>{
     if(button.dataset.telegramCancel) await api(`/v1/admin/telegram/sessions/${id}`,{method:'DELETE'});
     else if(button.dataset.telegramRename) {
       const current=state.telegramSessions.find(s=>s.id===id);
-      const label=prompt('Nama sesi baru:',current.label);
-      if(label===null)return;
-      await api(`/v1/admin/telegram/sessions/${id}`,{method:'PATCH',body:JSON.stringify({label:label.trim()})});
+      const decision=await askAction({badge:'Telegram sessions',title:'Ubah nama sesi',message:'Nama ini tampil di daftar sesi Telegram.',
+        confirmLabel:'Simpan nama',fieldLabel:'Nama sesi baru',fieldValue:current.label,maxLength:80,minLength:2});
+      if(!decision)return;
+      await api(`/v1/admin/telegram/sessions/${id}`,{method:'PATCH',body:JSON.stringify({label:decision.value})});
     } else if(button.dataset.telegramActive) await api(`/v1/admin/telegram/sessions/${id}`,{method:'PATCH',body:JSON.stringify({active:button.dataset.value==='true'})});
     else if(button.dataset.telegramCheck) {
       const input=$('telegram-supplier-username');
@@ -265,7 +508,8 @@ document.addEventListener('click',async event=>{
       error('');
       return;
     } else if(button.dataset.telegramDelete) {
-      if(!confirm('Cabut login Telegram dan hapus sesi ini?'))return;
+      if(!await askAction({badge:'Telegram sessions',title:'Hapus sesi Telegram?',
+        message:'Login Telegram untuk sesi ini akan dicabut dan sesi dihapus.',confirmLabel:'Ya, hapus sesi',tone:'danger'}))return;
       await api(`/v1/admin/telegram/sessions/${id}`,{method:'DELETE'});
     }
     await refreshTelegram();error('');
@@ -274,15 +518,20 @@ document.addEventListener('click',async event=>{
 document.addEventListener('click',async event=>{
   const button=event.target.closest('[data-detail]');if(!button)return;
   const product=state.products.find(p=>p.id===button.dataset.detail);if(!product)return;
+  const requestId=++detailRequest;
+  state.historyProductId=product.id;
+  state.historyPage=1;
   try {
-    const history=await api(`/v1/admin/products/${product.id}/history`);
-    $('product-detail').innerHTML=`<div class="panel-head"><div><h3>${esc(product.source_name)}</h3><p>Review katalog dan riwayat maksimal 100 snapshot</p></div><button class="link-button" id="close-detail">Tutup ×</button></div>
+    await loadStockHistory(false);
+    if(requestId!==detailRequest)return;
+    $('product-detail').innerHTML=`<div class="panel-head"><div><h3>${esc(product.source_name)}</h3><p>Review katalog dan riwayat stok per halaman</p></div><button class="link-button" id="close-detail">Tutup ×</button></div>
       <div class="product-description"><strong>Deskripsi supplier</strong><p id="detail-description">${esc(product.description||'Belum tersedia dari detail supplier.')}</p><small id="detail-description-date">Terakhir dibaca: ${date(product.description_verified_at)}</small></div>
       <form id="catalog-form" class="form"><div class="detail-grid"><label>Nama tampil<input class="input" name="display_name" required value="${esc(product.display_name)}"></label><label>Status review<select class="input" name="approval_status"><option ${product.approval_status==='PENDING'?'selected':''}>PENDING</option><option ${product.approval_status==='APPROVED'?'selected':''}>APPROVED</option><option ${product.approval_status==='BLOCKED'?'selected':''}>BLOCKED</option></select></label><label>Referensi izin<input class="input" name="approval_ref" value="${esc(product.approval_ref||'')}" placeholder="Dokumen izin distribusi"></label><div><small>Stok</small><strong id="detail-stock">${product.availability==='AVAILABLE'?num(product.last_stock):product.availability==='SOLD_OUT'?'Sold Out':'Belum terverifikasi'}</strong></div><div><small>Harga supplier</small><strong id="detail-cost">${money(product.last_cost_idr)}</strong></div><div><small>Harga jual otomatis per unit</small><strong id="detail-sale">${money(product.display_price_idr)}</strong><small>Markup tetap Rp10.000</small></div><label class="check"><input type="checkbox" name="enabled" ${product.enabled?'checked':''}> Tampilkan di bot buyer setelah review disetujui</label></div><button class="button" type="submit">Simpan review</button></form>
-      <div class="history-title"><h3>Riwayat stok</h3></div>`+table(['Waktu','Stok','IDR','USD','Status'],history.map(h=>`<tr><td>${date(h.observed_at)}</td><td>${h.quantity==null?'—':num(h.quantity)}</td><td>${money(h.price_idr)}</td><td>${h.price_usd==null?'—':'$'+esc(h.price_usd)}</td><td>${badge(h.availability,h.availability==='AVAILABLE'?'good':h.availability==='SOLD_OUT'?'bad':'warn')}</td></tr>`),'Belum ada riwayat.');
+      <div class="history-title"><h3>Riwayat stok</h3></div><div id="stock-history-table"></div><nav id="history-pagination" class="pagination" aria-label="Halaman riwayat stok"></nav>`;
     $('product-detail').dataset.productId=product.id;
     $('product-detail').classList.remove('hidden');$('product-detail').scrollIntoView({behavior:'smooth'});
-    $('close-detail').addEventListener('click',()=>$('product-detail').classList.add('hidden'));
+    renderStockHistory();
+    $('close-detail').addEventListener('click',()=>{detailRequest++;historyRequest++;$('product-detail').classList.add('hidden')});
     $('catalog-form').addEventListener('submit',async e=>{
       e.preventDefault();const f=new FormData(e.target);
       const body={display_name:f.get('display_name'),approval_status:f.get('approval_status'),approval_ref:f.get('approval_ref')||null,enabled:f.has('enabled')};
@@ -291,8 +540,8 @@ document.addEventListener('click',async event=>{
     });
   } catch(e){error(e.message)}
 });
-show(['overview','inventory','alerts','sync','telegram','settings'].includes(location.hash.slice(1))?location.hash.slice(1):'overview');
+routeFromHash();
 refresh();
 setInterval(()=>{if(state.telegramSessions.some(s=>s.status==='scanning'))refreshTelegram().catch(e=>error(e.message))},3000);
-setInterval(()=>{if(!document.hidden)refresh()},60000);
+setInterval(()=>{if(!document.hidden && !document.activeElement.matches('form[data-fulfill] textarea'))refresh()},60000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden && Date.now()-lastRefreshAt>=60000)refresh()});

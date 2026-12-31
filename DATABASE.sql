@@ -136,6 +136,43 @@ CREATE TABLE audit_log (
  metadata jsonb NOT NULL DEFAULT '{}',
  created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE purchase_requests (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ telegram_user_id bigint NOT NULL,
+ telegram_message_id bigint NOT NULL,
+ catalog_product_id uuid NOT NULL REFERENCES catalog_products(id),
+ product_name text NOT NULL,
+ product_description text,
+ quantity integer NOT NULL CHECK(quantity > 0),
+ unit_price_idr bigint NOT NULL CHECK(unit_price_idr > 0),
+ total_idr bigint NOT NULL CHECK(total_idr = quantity * unit_price_idr),
+ status text NOT NULL DEFAULT 'QUOTED' CHECK(status IN ('QUOTED','WAITING_PAYMENT','PAYMENT_REVIEW','REJECTED','PAID','CANCELLED')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ paid_at timestamptz,
+ payment_reference text,
+ proof_message_id bigint,
+ proof_received_at timestamptz,
+ proof_media_type text CHECK (proof_media_type IN ('image/png','image/jpeg','application/pdf')),
+ proof_data bytea,
+ rejected_at timestamptz,
+ rejection_reason text CHECK (rejection_reason IS NULL OR length(rejection_reason) <= 500),
+ approved_by_admin_id bigint,
+ fulfillment_message_id bigint,
+ fulfilled_at timestamptz,
+ CHECK ((proof_message_id IS NULL) = (proof_received_at IS NULL)),
+ CHECK ((proof_media_type IS NULL) = (proof_data IS NULL)),
+ CHECK ((fulfillment_message_id IS NULL) = (fulfilled_at IS NULL)),
+ CHECK (status <> 'PAID' OR (paid_at IS NOT NULL AND NULLIF(btrim(payment_reference),'') IS NOT NULL)),
+ UNIQUE(telegram_user_id, telegram_message_id)
+);
+CREATE INDEX purchase_requests_created_at ON purchase_requests(created_at DESC);
+CREATE UNIQUE INDEX purchase_requests_payment_reference ON purchase_requests(payment_reference) WHERE payment_reference IS NOT NULL;
+CREATE TABLE qris_asset (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ media_type text NOT NULL CHECK(media_type IN ('image/png','image/jpeg')),
+ image_data bytea NOT NULL,
+ uploaded_at timestamptz NOT NULL DEFAULT now()
+);
 -- Use DB transaction/row lock + app-level state machine to enforce order transitions,
 -- verified total = SUM(quantity*unit_price_xtr), cross-supplier snapshot consistency,
 -- matching charge id and eligibility; do not rely on CHECK alone.

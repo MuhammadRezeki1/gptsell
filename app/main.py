@@ -1,4 +1,6 @@
 """StockHub monitor API. Public access is restricted by the Nginx auth gateway."""
+import base64
+import binascii
 import json
 import os
 from datetime import datetime, timezone
@@ -8,11 +10,12 @@ from uuid import UUID
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.parser import description_from_detail, eligible_name, parse_detail
+from app.bot.main import BotAPI, BotAPIError
 from app.pricing import selling_price_idr
 from app.telegram_sessions import router as telegram_sessions_router
 
@@ -92,6 +95,28 @@ class CatalogPatch(BaseModel):
     approval_ref: str | None = Field(default=None, max_length=200)
     display_name: str = Field(min_length=2, max_length=200)
     enabled: bool = False
+
+
+class QrisImageIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    media_type: Literal["image/png", "image/jpeg"]
+    image_base64: str = Field(max_length=1_500_000)
+
+
+class PaymentConfirmationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    payment_reference: str = Field(min_length=3, max_length=100)
+
+
+class FulfillmentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    description: str = Field(default="", max_length=1000)
+    credentials: str = Field(min_length=1, max_length=3000)
+
+
+class PaymentRejectionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=1, max_length=500)
 
 
 @app.get("/health/live")
@@ -310,16 +335,29 @@ def overview():
         "supplier_count": len(rows("SELECT id FROM suppliers")),
         "last_run": as_json(latest),
         "mode": "development" if os.getenv("APP_ENV") == "development" else "production",
-        "checkout_enabled": False,
+        "checkout_enabled": bool(one("SELECT singleton FROM qris_asset WHERE singleton=true")),
     }
 
 
 @app.get("/v1/admin/products/{product_id}/history")
-def history(product_id: UUID):
-    return as_json(rows(
-        "SELECT quantity,price_idr,price_usd,availability,observed_at FROM stock_snapshots WHERE source_product_id=%s ORDER BY observed_at DESC LIMIT 100",
-        (product_id,),
-    ))
+def history(product_id: UUID, page: int = Query(default=1, ge=1),
+            page_size: int = Query(default=5, ge=1, le=50)):
+    with db() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        total = conn.execute(
+            "SELECT count(*) AS total FROM stock_snapshots WHERE source_product_id=%s",
+            (product_id,),
+        ).fetchone()["total"]
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, total_pages)
+        items = conn.execute(
+            """SELECT quantity,price_idr,price_usd,availability,observed_at
+               FROM stock_snapshots WHERE source_product_id=%s
+               ORDER BY observed_at DESC,id DESC LIMIT %s OFFSET %s""",
+            (product_id, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return {"items": as_json(items), "page": page, "page_size": page_size,
+            "total": total, "total_pages": total_pages}
 
 
 @app.get("/v1/admin/sync/runs")
@@ -340,6 +378,232 @@ def sync_runs(page: int = Query(default=1, ge=1),
         ).fetchall()
     return {"items": as_json(items), "page": page, "page_size": page_size,
             "total": total, "total_pages": total_pages}
+
+
+PURCHASE_REQUEST_SELECT = """SELECT pr.id,pr.telegram_user_id,pr.product_name,
+                                 COALESCE(NULLIF(pr.product_description,''),sp.description) AS product_description,
+                                 pr.quantity,pr.unit_price_idr,
+                                 pr.total_idr,pr.status,pr.created_at,pr.paid_at,pr.payment_reference,
+                                 pr.proof_received_at,pr.proof_media_type,pr.approved_by_admin_id,
+                                 pr.fulfilled_at,pr.rejected_at,pr.rejection_reason
+                          FROM purchase_requests pr
+                          JOIN catalog_products cp ON cp.id=pr.catalog_product_id
+                          JOIN source_products sp ON sp.id=cp.source_product_id"""
+
+
+@app.get("/v1/admin/purchase-requests")
+def purchase_requests(page: int = Query(default=1, ge=1),
+                      page_size: int = Query(default=10, ge=1, le=50)):
+    with db() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        total = conn.execute("SELECT count(*) AS total FROM purchase_requests").fetchone()["total"]
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, total_pages)
+        items = conn.execute(
+            PURCHASE_REQUEST_SELECT + " ORDER BY pr.created_at DESC,pr.id DESC LIMIT %s OFFSET %s",
+            (page_size, (page - 1) * page_size),
+        ).fetchall()
+    return {"items": as_json(items), "page": page, "page_size": page_size,
+            "total": total, "total_pages": total_pages}
+
+
+@app.get("/v1/admin/purchase-requests/{request_id}")
+def purchase_request(request_id: UUID):
+    found = one(PURCHASE_REQUEST_SELECT + " WHERE pr.id=%s", (request_id,))
+    if not found:
+        raise HTTPException(404, "Permintaan tidak ditemukan")
+    return as_json(found)
+
+
+@app.get("/v1/admin/purchase-requests/{request_id}/proof")
+def purchase_proof(request_id: UUID):
+    found = one("SELECT proof_media_type,proof_data FROM purchase_requests WHERE id=%s", (request_id,))
+    if not found or found["proof_data"] is None:
+        raise HTTPException(404, "Bukti transfer belum tersedia")
+    return Response(content=bytes(found["proof_data"]), media_type=found["proof_media_type"],
+                    headers={"Cache-Control": "no-store", "Content-Disposition": "inline"})
+
+
+@app.post("/v1/admin/purchase-requests/{request_id}/approve-and-deliver")
+def approve_and_deliver(request_id: UUID, body: FulfillmentIn):
+    credentials = body.credentials.strip()
+    if not credentials:
+        raise HTTPException(422, "Deskripsi dan kredensial tidak boleh kosong")
+    details = "\n\n".join(part for part in (body.description.strip(), credentials) if part)
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "Token bot Telegram belum dikonfigurasi pada layanan API")
+    with db() as conn:
+        found = conn.execute(
+            """SELECT id,telegram_user_id,product_name,quantity,status,
+                      proof_received_at,fulfilled_at
+               FROM purchase_requests WHERE id=%s FOR UPDATE""", (request_id,),
+        ).fetchone()
+        if not found:
+            raise HTTPException(404, "Permintaan tidak ditemukan")
+        if found["fulfilled_at"] is not None:
+            raise HTTPException(409, "Detail produk sudah dikirim")
+        if found["status"] not in ("PAYMENT_REVIEW", "PAID"):
+            raise HTTPException(409, "Pembayaran belum siap diproses")
+        if found["status"] == "PAYMENT_REVIEW" and found["proof_received_at"] is None:
+            raise HTTPException(409, "Bukti transfer belum tersedia")
+        message = (f"Detail pembelian #{str(request_id)[:8]}\n"
+                   f"Produk: {found['product_name']}\n"
+                   f"Quantity: {found['quantity']} unit\n\n"
+                   + f"Deskripsi dan kredensial:\n{details}")
+        if len(message) > 4096:
+            raise HTTPException(422, "Detail produk terlalu panjang untuk Telegram")
+        try:
+            sent = BotAPI(token).call("sendMessage", {"chat_id": found["telegram_user_id"],
+                                                    "text": message})
+        except (BotAPIError, ValueError):
+            raise HTTPException(502, "Status pengiriman belum pasti. Periksa chat pembeli sebelum mencoba lagi") from None
+        conn.execute(
+            """UPDATE purchase_requests SET status='PAID',paid_at=COALESCE(paid_at,now()),
+                      payment_reference=COALESCE(payment_reference,%s),
+                      fulfillment_message_id=%s,fulfilled_at=now() WHERE id=%s""",
+            ("DASH-" + str(request_id), sent["message_id"], request_id),
+        )
+    return {"id": str(request_id), "status": "PAID", "delivered": True}
+
+
+@app.post("/v1/admin/purchase-requests/{request_id}/reject")
+def reject_payment(request_id: UUID, body: PaymentRejectionIn):
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(422, "Alasan penolakan tidak boleh kosong")
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "Token bot Telegram belum dikonfigurasi pada layanan API")
+    with db() as conn:
+        found = conn.execute(
+            """SELECT telegram_user_id,status,proof_received_at
+               FROM purchase_requests WHERE id=%s FOR UPDATE""", (request_id,),
+        ).fetchone()
+        if not found:
+            raise HTTPException(404, "Permintaan tidak ditemukan")
+        if found["status"] != "PAYMENT_REVIEW" or found["proof_received_at"] is None:
+            raise HTTPException(409, "Hanya bukti yang menunggu verifikasi dapat ditolak")
+        message = (f"Bukti pembayaran #{str(request_id)[:8]} ditolak admin.\n"
+                   f"Alasan: {reason}\n\n"
+                   "Ketuk Kirim ulang bukti dan unggah bukti transfer yang benar. "
+                   "Pesanan belum dinyatakan lunas.")
+        try:
+            BotAPI(token).call("sendMessage", {"chat_id": found["telegram_user_id"],
+                                               "text": message,
+                                               "reply_markup": {"inline_keyboard": [[
+                                                   {"text": "Kirim ulang bukti",
+                                                    "callback_data": f"paid:{request_id}"}]]}})
+        except (BotAPIError, ValueError):
+            raise HTTPException(502, "Status pemberitahuan belum pasti. Periksa chat pembeli sebelum mencoba lagi") from None
+        conn.execute(
+            """UPDATE purchase_requests SET status='REJECTED',rejected_at=now(),
+                      rejection_reason=%s WHERE id=%s""", (reason, request_id),
+        )
+    return {"id": str(request_id), "status": "REJECTED"}
+
+
+@app.get("/v1/admin/sales")
+def sales(page: int = Query(default=1, ge=1),
+          page_size: int = Query(default=10, ge=1, le=50)):
+    source = """ FROM (
+      SELECT pr.id::text AS order_no,pr.product_name,pr.quantity,
+             pr.unit_price_idr AS unit_price,pr.total_idr AS total,
+             'IDR' AS currency,pr.telegram_user_id,pr.paid_at,pr.status,
+             pr.payment_reference,pr.proof_received_at,pr.approved_by_admin_id,
+             pr.fulfilled_at
+      FROM purchase_requests pr WHERE pr.status='PAID'
+      UNION ALL
+      SELECT o.order_no,cp.display_name,oi.quantity,oi.unit_price_xtr,
+             oi.quantity*oi.unit_price_xtr,'XTR',u.telegram_user_id,
+             pe.created_at,o.status,pe.provider_charge_id,
+             NULL::timestamptz,NULL::bigint,NULL::timestamptz
+      FROM order_items oi JOIN orders o ON o.id=oi.order_id
+      JOIN payment_events pe ON pe.order_id=o.id AND pe.event_type='SUCCESSFUL_PAYMENT'
+      JOIN catalog_products cp ON cp.id=oi.catalog_product_id
+      LEFT JOIN users u ON u.id=o.buyer_id
+      WHERE o.status IN ('PAID','PROCESSING','COMPLETED')
+    ) AS paid_sales"""
+    with db() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        total = conn.execute("SELECT count(*) AS total" + source).fetchone()["total"]
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, total_pages)
+        items = conn.execute(
+            "SELECT order_no,product_name,quantity,unit_price,total,currency,"
+            " telegram_user_id,paid_at,status,payment_reference,"
+            " proof_received_at,approved_by_admin_id,fulfilled_at" + source +
+            " ORDER BY paid_at DESC,order_no DESC LIMIT %s OFFSET %s",
+            (page_size, (page - 1) * page_size),
+        ).fetchall()
+    return {"items": as_json(items), "page": page, "page_size": page_size,
+            "total": total, "total_pages": total_pages}
+
+
+@app.get("/v1/admin/qris")
+def qris_status():
+    found = one("SELECT media_type,uploaded_at FROM qris_asset WHERE singleton=true")
+    return {"configured": bool(found), "media_type": found["media_type"] if found else None,
+            "uploaded_at": as_json(found["uploaded_at"]) if found else None}
+
+
+@app.get("/v1/admin/qris/image")
+def qris_image():
+    found = one("SELECT media_type,image_data FROM qris_asset WHERE singleton=true")
+    if not found:
+        raise HTTPException(404, "QRIS belum diunggah")
+    return Response(content=bytes(found["image_data"]), media_type=found["media_type"],
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/admin/qris")
+def upload_qris(body: QrisImageIn):
+    try:
+        image = base64.b64decode(body.image_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(422, "Gambar QRIS tidak valid") from None
+    if not (100 <= len(image) <= 1_000_000):
+        raise HTTPException(422, "Ukuran gambar harus 100 byte sampai 1 MB")
+    if body.media_type == "image/png" and not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(422, "Berkas harus PNG")
+    if body.media_type == "image/jpeg" and not image.startswith(b"\xff\xd8\xff"):
+        raise HTTPException(422, "Berkas harus JPEG")
+    with db() as conn:
+        found = conn.execute(
+            """INSERT INTO qris_asset(singleton,media_type,image_data)
+               VALUES(true,%s,%s) ON CONFLICT(singleton) DO UPDATE
+               SET media_type=EXCLUDED.media_type,image_data=EXCLUDED.image_data,
+                   uploaded_at=now() RETURNING media_type,uploaded_at""",
+            (body.media_type, image),
+        ).fetchone()
+    return {"configured": True, "media_type": found["media_type"],
+            "uploaded_at": as_json(found["uploaded_at"])}
+
+
+@app.post("/v1/admin/purchase-requests/{request_id}/confirm")
+def confirm_qris_payment(request_id: UUID, body: PaymentConfirmationIn):
+    reference = body.payment_reference.strip()
+    if len(reference) < 3:
+        raise HTTPException(422, "Referensi pembayaran minimal 3 karakter")
+    try:
+        with db() as conn:
+            found = conn.execute("SELECT status,proof_received_at FROM purchase_requests WHERE id=%s FOR UPDATE",
+                                 (request_id,)).fetchone()
+            if not found:
+                raise HTTPException(404, "Permintaan tidak ditemukan")
+            if found["status"] not in ("WAITING_PAYMENT", "PAYMENT_REVIEW"):
+                raise HTTPException(409, "Hanya pembayaran QRIS yang menunggu verifikasi dapat dikonfirmasi")
+            if found["proof_received_at"] is not None:
+                raise HTTPException(409, "ACC bukti transfer melalui Telegram admin")
+            paid = conn.execute(
+                """UPDATE purchase_requests SET status='PAID',paid_at=now(),
+                          payment_reference=%s WHERE id=%s
+                   RETURNING id,status,paid_at,product_name,quantity,total_idr""",
+                (reference, request_id),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "Referensi pembayaran sudah dipakai") from None
+    return as_json(paid)
 
 
 @app.get("/v1/admin/alerts")

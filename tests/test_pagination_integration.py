@@ -2,8 +2,13 @@
 
 import os
 import unittest
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from uuid import uuid4
 
 import psycopg
+from psycopg.rows import dict_row
 
 
 @unittest.skipUnless(os.getenv("DATABASE_URL"), "requires PostgreSQL")
@@ -57,6 +62,54 @@ class PaginationTests(unittest.TestCase):
             self.assertEqual(second["page"], 1)
         last = sync_runs(page=999, page_size=3)
         self.assertEqual(last["page"], last["total_pages"])
+
+    def test_stock_history_pages_include_every_snapshot(self):
+        from app.main import history
+
+        conn = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+        try:
+            supplier_id = conn.execute(
+                "INSERT INTO suppliers(telegram_peer_id,display_name) VALUES(%s,'History test') RETURNING id",
+                (uuid4().int % 10**15,),
+            ).fetchone()["id"]
+            product_id = conn.execute(
+                """INSERT INTO source_products(supplier_id,source_key,source_name)
+                   VALUES(%s,%s,'History test') RETURNING id""",
+                (supplier_id, "history-" + uuid4().hex),
+            ).fetchone()["id"]
+            base = datetime.now(timezone.utc)
+            for index in range(13):
+                run_id = conn.execute(
+                    "INSERT INTO sync_runs(supplier_id,status) VALUES(%s,'SUCCESS') RETURNING id",
+                    (supplier_id,),
+                ).fetchone()["id"]
+                conn.execute(
+                    """INSERT INTO stock_snapshots
+                       (run_id,source_product_id,quantity,price_idr,availability,
+                        parser_version,observed_at)
+                       VALUES(%s,%s,%s,16000,'AVAILABLE','test',%s)""",
+                    (run_id, product_id, index + 1, base + timedelta(minutes=index)),
+                )
+
+            class RollbackConnection:
+                def execute(self, sql, params=None):
+                    if sql.startswith("SET TRANSACTION"):
+                        return None
+                    return conn.execute(sql, params)
+
+            with patch("app.main.db", return_value=nullcontext(RollbackConnection())):
+                first = history(product_id, page=1, page_size=5)
+                second = history(product_id, page=2, page_size=5)
+                third = history(product_id, page=3, page_size=5)
+                last = history(product_id, page=999, page_size=5)
+            self.assertEqual((first["total"], first["total_pages"]), (13, 3))
+            self.assertEqual([item["quantity"] for item in first["items"]], [13, 12, 11, 10, 9])
+            self.assertEqual([item["quantity"] for item in second["items"]], [8, 7, 6, 5, 4])
+            self.assertEqual([item["quantity"] for item in third["items"]], [3, 2, 1])
+            self.assertEqual(last, third)
+        finally:
+            conn.rollback()
+            conn.close()
 
 
 if __name__ == "__main__":

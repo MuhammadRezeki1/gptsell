@@ -8,9 +8,16 @@ The local endpoint binds only to loopback. For an internet deployment, supply a 
 
 Existing PostgreSQL volumes require the one-time migration below before rebuilding the API. Fresh volumes already use the updated `DATABASE.sql`.
 
+For dashboard payment review and automatic buyer delivery, apply `migrations/007_dashboard_payment_fulfillment.sql` after migrations 004–006. Apply `migrations/008_payment_rejection.sql` for rejection and resubmission, then rebuild both `api` and `bot`. The API needs the same `TELEGRAM_BOT_TOKEN` as the bot. Back up the database before applying the migration.
+
 ```powershell
 Get-Content -Raw migrations/002_descriptions_and_idr_pricing.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
 Get-Content -Raw migrations/003_preserve_catalog_intent_on_restock.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
+Get-Content -Raw migrations/004_purchase_requests.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
+Get-Content -Raw migrations/005_qris_checkout.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
+Get-Content -Raw migrations/006_bot_proof_fulfillment.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
+Get-Content -Raw migrations/007_dashboard_payment_fulfillment.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
+Get-Content -Raw migrations/008_payment_rejection.sql | docker compose exec -T db psql -U stockhub -d stockhub -v ON_ERROR_STOP=1
 docker compose --profile telegram --profile bot up -d --build api collector bot
 ```
 

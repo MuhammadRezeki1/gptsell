@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from app.bot.main import BotAPI, catalog_text, handle_update, monitor_text, product_text, response_for, short_product_label
+from app.bot.main import BotAPI, approved_products, catalog_text, handle_update, monitor_text, product_text, response_for, short_product_label
+from app.pricing import MARKUP_IDR
 
 
 class FakeAPI:
@@ -16,12 +17,28 @@ class FakeAPI:
     def call(self, method, payload):
         self.sent.append((method, payload))
 
+    def download_file(self, file_id):
+        return b"\xff\xd8\xffproof"
+
     def send_photo(self, chat_id, path, caption, reply_markup):
         self.sent.append(("sendPhoto", {"chat_id": chat_id, "path": path,
                                         "caption": caption, "reply_markup": reply_markup}))
 
+    def send_photo_bytes(self, chat_id, image_data, media_type, caption, reply_markup):
+        self.sent.append(("sendPhoto", {"chat_id": chat_id, "image_data": image_data,
+                                        "media_type": media_type, "caption": caption,
+                                        "reply_markup": reply_markup}))
+
 
 class BotTests(unittest.TestCase):
+    def test_buyer_catalog_query_binds_markup_before_freshness(self):
+        with patch("app.bot.main.psycopg.connect") as connect:
+            connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = []
+            approved_products("unused", 600)
+        query, parameters = connect.return_value.__enter__.return_value.execute.call_args.args
+        self.assertIn("cp.display_price_idr = sp.last_cost_idr + %s", query)
+        self.assertEqual(parameters, (MARKUP_IDR, 600))
+
     def test_product_photo_uses_multipart_upload(self):
         image = Path(__file__).resolve().parents[1] / "app" / "bot" / "product_images" / "tg_b51913e5fbe2264e6fc62588.png"
         captured = []
@@ -62,8 +79,58 @@ class BotTests(unittest.TestCase):
         self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
                          "product:tg_b51913e5fbe2264e6fc62588")
         self.assertIn("1. ChatGPT Free", payload["text"])
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["text"], "1. GPT Free")
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["text"], "1. GPT Free · Ready")
         self.assertNotIn("Buy", str(payload["reply_markup"]))
+
+    def test_buyer_sees_ready_and_sold_out_status_without_sold_out_checkout(self):
+        ready_key = "tg_000000000000000000000001"
+        sold_key = "tg_000000000000000000000002"
+        rows = [
+            {"source_key": ready_key, "display_name": "ChatGPT Free", "availability": "AVAILABLE",
+             "last_stock": 2, "display_price_idr": 15100},
+            {"source_key": sold_key, "display_name": "ChatGPT Plus", "availability": "SOLD_OUT",
+             "last_stock": 0, "display_price_idr": None, "description": "Akses satu bulan."},
+        ]
+        api = FakeAPI()
+        with patch("app.bot.main.approved_products", return_value=rows):
+            handle_update(api, {"message": {"chat": {"id": 17, "type": "private"},
+                                            "text": "/catalog"}}, "unused", 600)
+            handle_update(api, {"message": {"chat": {"id": 17, "type": "private"},
+                                            "text": "/stock"}}, "unused", 600)
+            handle_update(api, {"callback_query": {"id": "sold", "from": {"id": 17},
+                                                   "data": "product:" + sold_key,
+                                                   "message": {"chat": {"id": 17, "type": "private"}}}},
+                          "unused", 600)
+        catalog = api.sent[0][1]
+        self.assertIn("ChatGPT Free · Ready", catalog["text"])
+        self.assertIn("ChatGPT Plus · Habis", catalog["text"])
+        self.assertEqual(catalog["reply_markup"]["inline_keyboard"][1][0]["text"],
+                         "2. GPT Plus · Habis")
+        stock = api.sent[1][1]
+        self.assertIn("ChatGPT Free · Ready", stock["text"])
+        self.assertNotIn("ChatGPT Plus", stock["text"])
+        self.assertEqual(api.sent[-1][0], "sendMessage")
+        detail = api.sent[-1][1]
+        self.assertIn("Status: Habis", detail["text"])
+        self.assertIn("Harga: Belum tersedia", detail["text"])
+        self.assertNotIn("Diperbarui:", detail["text"])
+        self.assertNotIn("Buy all", str(detail["reply_markup"]))
+        self.assertNotIn("quantity:", str(detail["reply_markup"]))
+
+    def test_old_buy_button_cannot_open_qris_after_stock_sells_out(self):
+        key = "tg_000000000000000000000002"
+        sold_out = {"source_key": key, "display_name": "ChatGPT Plus",
+                    "availability": "SOLD_OUT", "last_stock": 0,
+                    "display_price_idr": None}
+        api = FakeAPI()
+        callback = {"callback_query": {"id": "old-buy", "from": {"id": 17},
+                                       "data": "buy:" + key + ":1",
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        with patch("app.bot.main.approved_products", return_value=[sold_out]), \
+             patch("app.bot.main.record_purchase_request") as save:
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        save.assert_not_called()
+        self.assertIn("habis", api.sent[-1][1]["text"])
 
     def test_catalog_pagination_edits_message_and_keeps_stable_product_keys(self):
         api = FakeAPI()
@@ -120,7 +187,222 @@ class BotTests(unittest.TestCase):
         self.assertEqual([item[0] for item in api.sent], ["answerCallbackQuery", "sendPhoto"])
         self.assertIn("Rp15.100 per unit", api.sent[1][1]["caption"])
         self.assertIn("Akses GPT terverifikasi", api.sent[1][1]["caption"])
+        self.assertNotIn("Diperbarui:", api.sent[1][1]["caption"])
         self.assertIn("catalog", str(api.sent[1][1]["reply_markup"]))
+        self.assertIn("quantity:tg_b51913e5fbe2264e6fc62588", str(api.sent[1][1]["reply_markup"]))
+        self.assertIn("buy:tg_b51913e5fbe2264e6fc62588:2", str(api.sent[1][1]["reply_markup"]))
+        self.assertIn("allstock:tg_b51913e5fbe2264e6fc62588:2", str(api.sent[1][1]["reply_markup"]))
+        self.assertIn("2 × Rp15.100 = Rp30.200", api.sent[1][1]["caption"])
+        self.assertNotIn("Bayar", str(api.sent[1][1]["reply_markup"]))
+
+    def test_buy_all_uses_fresh_stock_and_exact_total(self):
+        api = FakeAPI()
+        key = "tg_b51913e5fbe2264e6fc62588"
+        product = {"source_key": key, "catalog_id": "catalog-1", "display_name": "GPT Plus",
+                   "last_stock": 210, "display_price_idr": 26000}
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        callback = {"update_id": 42, "callback_query": {
+            "id": "buy-all-42", "from": {"id": 17}, "data": f"allstock:{key}:210",
+            "message": {"chat": {"id": 17, "type": "private"}}}}
+        purchase = {"id": request_id, "product_name": "GPT Plus", "quantity": 210,
+                    "unit_price_idr": 26000, "total_idr": 5460000,
+                    "status": "QUOTED", "created": True}
+        with patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.get_qris_asset", return_value={"media_type": "image/png",
+                                                                  "image_data": b"qris"}), \
+             patch("app.bot.main.record_purchase_request", return_value=purchase) as save, \
+             patch("app.bot.main.set_request_status", return_value=True):
+            handle_update(api, callback, "unused", 600, frozenset())
+        save.assert_called_once_with("unused", 17, -43, product, 210)
+        self.assertEqual(api.sent[1][0], "sendPhoto")
+        self.assertIn("Quantity: 210", api.sent[1][1]["caption"])
+        self.assertIn("Harga/unit: Rp26.000", api.sent[1][1]["caption"])
+        self.assertIn("Total bayar: Rp5.460.000", api.sent[1][1]["caption"])
+        self.assertEqual([method for method, _ in api.sent], ["answerCallbackQuery", "sendPhoto"])
+
+    def test_buy_all_rejects_changed_stock_before_creating_order(self):
+        api = FakeAPI()
+        key = "tg_b51913e5fbe2264e6fc62588"
+        callback = {"callback_query": {"id": "buy-all-old", "from": {"id": 17},
+                                       "data": f"allstock:{key}:210",
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        product = {"source_key": key, "last_stock": 200, "display_price_idr": 26000}
+        with patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.record_purchase_request") as save:
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        save.assert_not_called()
+        self.assertIn("Stok berubah menjadi 200", api.sent[-1][1]["text"])
+
+    def test_preset_quantity_uses_selected_units(self):
+        api = FakeAPI()
+        key = "tg_b51913e5fbe2264e6fc62588"
+        product = {"source_key": key, "catalog_id": "catalog-1", "display_name": "GPT Plus",
+                   "last_stock": 30, "display_price_idr": 26000}
+        callback = {"update_id": 43, "callback_query": {"id": "buy-25", "from": {"id": 17},
+                                                  "data": f"buy:{key}:25",
+                                                  "message": {"chat": {"id": 17,
+                                                                       "type": "private"}}}}
+        purchase = {"id": "12345678-1234-1234-1234-123456789abc", "product_name": "GPT Plus",
+                    "quantity": 25, "unit_price_idr": 26000, "total_idr": 650000,
+                    "status": "WAITING_PAYMENT", "created": False}
+        with patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.get_qris_asset", return_value={"media_type": "image/png",
+                                                                  "image_data": b"qris"}), \
+             patch("app.bot.main.record_purchase_request", return_value=purchase) as save:
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        save.assert_called_once_with("unused", 17, -44, product, 25)
+        self.assertIn("Total bayar: Rp650.000", api.sent[1][1]["caption"])
+
+    def test_quantity_reply_validates_stock_and_logs_request(self):
+        api = FakeAPI()
+        key = "tg_b51913e5fbe2264e6fc62588"
+        product = {"source_key": key, "catalog_id": "catalog-1",
+                   "display_name": "ChatGPT Free", "last_stock": 2,
+                   "display_price_idr": 15100}
+        callback = {"callback_query": {"id": "quantity", "from": {"id": 17},
+                                        "data": "quantity:" + key,
+                                        "message": {"chat": {"id": 17, "type": "private"}}}}
+        with patch("app.bot.main.approved_products", return_value=[product]):
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        prompt = api.sent[-1][1]
+        self.assertTrue(prompt["reply_markup"]["force_reply"])
+        base = {"message": {"chat": {"id": 17, "type": "private"},
+                            "from": {"id": 17}, "message_id": 50,
+                            "reply_to_message": {"text": prompt["text"],
+                                                 "from": {"is_bot": True}}}}
+        with patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.get_qris_asset", return_value={"media_type":"image/png","image_data":b"image"}), \
+             patch("app.bot.main.record_purchase_request") as save, \
+             patch("app.bot.main.set_request_status", return_value=True) as change:
+            handle_update(api, {"message": {**base["message"], "text": "3"}},
+                          "unused", 600, frozenset({99}))
+            save.assert_not_called()
+            save.return_value = {"id": "12345678-1234-1234-1234-123456789abc",
+                                 "product_name": "ChatGPT Free", "quantity": 2,
+                                 "unit_price_idr": 15100, "total_idr": 30200,
+                                 "status": "QUOTED", "created": True}
+            handle_update(api, {"message": {**base["message"], "text": "2"}},
+                          "unused", 600, frozenset({99}))
+            save.assert_called_once_with("unused", 17, 50, product, 2)
+            change.assert_called_once_with("unused", save.return_value["id"], 17,
+                                           "QUOTED", "WAITING_PAYMENT")
+        self.assertIn("Stok terverifikasi hanya 2", api.sent[-2][1]["text"])
+        self.assertEqual(api.sent[-1][0], "sendPhoto")
+        self.assertIn("Quantity: 2", api.sent[-1][1]["caption"])
+        self.assertIn("Harga/unit: Rp15.100", api.sent[-1][1]["caption"])
+        self.assertIn("Rp30.200", api.sent[-1][1]["caption"])
+        self.assertIn("paid:", str(api.sent[-1][1]["reply_markup"]))
+
+    def test_qris_button_rechecks_buyer_product_and_sends_exact_total(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        purchase = {"id": request_id, "catalog_product_id": "catalog-1",
+                    "product_name": "ChatGPT Free", "quantity": 2,
+                    "unit_price_idr": 15100, "total_idr": 30200,
+                    "status": "QUOTED"}
+        product = {"catalog_id": "catalog-1", "last_stock": 2,
+                   "display_price_idr": 15100}
+        callback = {"callback_query": {"id": "pay", "from": {"id": 17},
+                                       "data": "pay:" + request_id,
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        with patch("app.bot.main.get_purchase_request", return_value=purchase) as get_order, \
+             patch("app.bot.main.get_qris_asset", return_value={"media_type":"image/png","image_data":b"qris"}), \
+             patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.set_request_status", return_value=True) as change:
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        get_order.assert_called_once()
+        change.assert_called_once()
+        self.assertEqual(api.sent[1][0], "sendPhoto")
+        self.assertIn("Rp30.200", api.sent[1][1]["caption"])
+        self.assertIn("Quantity: 2", api.sent[1][1]["caption"])
+        self.assertEqual([method for method, _ in api.sent], ["answerCallbackQuery", "sendPhoto"])
+
+    def test_qris_button_rejects_price_change(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        callback = {"callback_query": {"id": "pay", "from": {"id": 17},
+                                       "data": "pay:" + request_id,
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        purchase = {"catalog_product_id": "catalog-1", "quantity": 2,
+                    "unit_price_idr": 15100, "status": "QUOTED"}
+        with patch("app.bot.main.get_purchase_request", return_value=purchase), \
+             patch("app.bot.main.get_qris_asset", return_value={"media_type":"image/png","image_data":b"qris"}), \
+             patch("app.bot.main.approved_products", return_value=[{"catalog_id":"catalog-1",
+                                                                     "last_stock":2,"display_price_idr":16000}]), \
+             patch("app.bot.main.set_request_status") as change:
+            handle_update(api, callback, "unused", 600)
+        change.assert_not_called()
+        self.assertNotIn("sendPhoto", [method for method, _ in api.sent])
+        self.assertIn("Stok atau harga berubah", api.sent[-1][1]["text"])
+
+    def test_sudah_bayar_requests_proof_before_review(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        callback = {"callback_query": {"id": "paid", "from": {"id": 17},
+                                       "data": "paid:" + request_id,
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        purchase = {"product_name": "ChatGPT Free", "quantity": 2,
+                    "total_idr": 30200, "status": "WAITING_PAYMENT"}
+        with patch("app.bot.main.get_purchase_request", return_value=purchase), \
+             patch("app.bot.main.save_payment_proof") as save:
+            handle_update(api, callback, "unused", 600, frozenset({99}))
+        save.assert_not_called()
+        self.assertIn("Kode pembayaran: " + request_id, api.sent[1][1]["text"])
+        self.assertIn("Rp30.200", api.sent[1][1]["text"])
+        self.assertTrue(api.sent[1][1]["reply_markup"]["force_reply"])
+
+    def test_rejected_proof_can_be_sent_again(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        callback = {"callback_query": {"id": "retry", "from": {"id": 17},
+                                       "data": "paid:" + request_id,
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        purchase = {"product_name": "GPT Plus", "quantity": 1,
+                    "total_idr": 15100, "status": "REJECTED"}
+        with patch("app.bot.main.get_purchase_request", return_value=purchase):
+            handle_update(api, callback, "unused", 600)
+        self.assertIn("Kode pembayaran: " + request_id, api.sent[1][1]["text"])
+        self.assertTrue(api.sent[1][1]["reply_markup"]["force_reply"])
+
+    def test_proof_is_saved_for_dashboard_and_buyer_waits(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        proof_prompt = {"text": "Kirim bukti\nKode pembayaran: " + request_id,
+                        "from": {"is_bot": True}}
+        proof = {"message": {"chat": {"id": 17, "type": "private"},
+                             "from": {"id": 17}, "message_id": 51,
+                             "photo": [{"file_id": "proof-photo"}],
+                             "reply_to_message": proof_prompt}}
+        proof_row = {"id": request_id, "product_name": "GPT Plus", "quantity": 2,
+                     "unit_price_idr": 15100, "total_idr": 30200}
+        with patch("app.bot.main.save_payment_proof", return_value=proof_row) as save:
+            handle_update(api, proof, "unused", 600, frozenset({99}))
+        save.assert_called_once_with("unused", unittest.mock.ANY, 17, 51,
+                                     "image/jpeg", b"\xff\xd8\xffproof")
+        self.assertEqual([method for method, _ in api.sent], ["sendMessage"])
+        self.assertEqual(api.sent[0][1]["chat_id"], 17)
+        self.assertIn("dashboard admin", api.sent[0][1]["text"])
+        self.assertIn("menunggu proses", api.sent[0][1]["text"])
+
+    def test_buyer_cannot_approve_payment_or_send_admin_fulfillment(self):
+        api = FakeAPI()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        approval = {"callback_query": {"id": "fake-acc", "from": {"id": 17},
+                                       "data": f"approve:{request_id}:51",
+                                       "message": {"chat": {"id": 17, "type": "private"}}}}
+        with patch("app.bot.main.approve_payment_proof") as acc:
+            handle_update(api, approval, "unused", 600, frozenset({99}))
+        acc.assert_not_called()
+        self.assertEqual([method for method, _ in api.sent], ["answerCallbackQuery"])
+
+        fake_delivery = {"message": {"chat": {"id": 17, "type": "private"},
+                                     "from": {"id": 17}, "message_id": 52,
+                                     "text": "fake credential",
+                                     "reply_to_message": {"text": "Kode pengiriman: " + request_id,
+                                                          "from": {"is_bot": True}}}}
+        with patch("app.bot.main.get_fulfillment_request") as lookup:
+            handle_update(api, fake_delivery, "unused", 600, frozenset({99}))
+        lookup.assert_not_called()
 
     def test_detail_callback_rechecks_approval(self):
         api = FakeAPI()
@@ -132,7 +414,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual([item[0] for item in api.sent], ["answerCallbackQuery", "sendMessage"])
         self.assertIn("belum tersedia", api.sent[1][1]["text"])
 
-    def test_admin_stock_buttons_hide_values_until_detail(self):
+    def test_admin_preview_buttons_hide_values_until_detail(self):
         api = FakeAPI()
         rows = [{"source_key": "tg_b51913e5fbe2264e6fc62588",
                  "source_name": "ChatGPT Free", "last_stock": 354,
@@ -141,7 +423,7 @@ class BotTests(unittest.TestCase):
                  "last_verified_at": datetime.now(timezone.utc)}]
         with patch("app.bot.main.monitored_products", return_value=rows):
             handle_update(api, {"message": {"chat": {"id": 17, "type": "private"},
-                                            "from": {"id": 17}, "text": "/stock"}},
+                                            "from": {"id": 17}, "text": "/preview"}},
                           "unused", 600, frozenset({17}))
             callback = {"callback_query": {"id": "cq3", "from": {"id": 17},
                                            "data": "admin_product:tg_b51913e5fbe2264e6fc62588",
@@ -155,9 +437,10 @@ class BotTests(unittest.TestCase):
         self.assertEqual(api.sent[2][0], "sendPhoto")
         self.assertIn("354 unit", api.sent[2][1]["caption"])
         self.assertIn("Rp15.100", api.sent[2][1]["caption"])
-        self.assertIn("PENDING", api.sent[2][1]["caption"])
+        self.assertNotIn("PENDING", api.sent[2][1]["caption"])
+        self.assertNotIn("Review:", api.sent[2][1]["caption"])
 
-    def test_qris_is_soon_and_cancel_creates_no_order(self):
+    def test_old_qris_button_is_rejected_and_cancel_creates_no_order(self):
         api = FakeAPI()
         base = {"from": {"id": 17}, "message": {"chat": {"id": 17, "type": "private"}}}
         handle_update(api, {"callback_query": {**base, "id": "cq4", "data": "qris_soon"}}, "unused", 600)
@@ -165,7 +448,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual([entry[0] for entry in api.sent],
                          ["answerCallbackQuery", "answerCallbackQuery", "sendMessage"])
         self.assertTrue(api.sent[0][1]["show_alert"])
-        self.assertIn("segera hadir", api.sent[0][1]["text"])
+        self.assertIn("quantity", api.sent[0][1]["text"])
         self.assertIn("Belum ada pesanan", api.sent[2][1]["text"])
         self.assertEqual(api.sent[2][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "catalog")
 
@@ -198,7 +481,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("Harga: Belum tersedia", caption)
         self.assertIn("tidak menyediakan deskripsi", caption)
         self.assertNotIn("qris_soon", buttons)
-        self.assertIn("'callback_data': 'stock'", buttons)
+        self.assertIn("'callback_data': 'preview'", buttons)
 
     def test_codex_verified_sold_out_is_labeled_habis_without_green_check(self):
         from app.bot.main import admin_product_text, catalog_keyboard, monitor_text
@@ -214,7 +497,9 @@ class BotTests(unittest.TestCase):
         self.assertIn("Sold Out", admin_product_text(rows[0]))
         rows[0]["description"] = "Deskripsi yang pernah diverifikasi."
         rows[0]["description_verified_at"] = datetime.now(timezone.utc)
-        self.assertIn("Deskripsi terakhir saat tersedia (dibaca ", admin_product_text(rows[0]))
+        self.assertIn("Deskripsi terakhir saat tersedia:", admin_product_text(rows[0]))
+        self.assertNotIn("Diperbarui:", admin_product_text(rows[0]))
+        self.assertNotIn("(dibaca ", admin_product_text(rows[0]))
 
     def test_api_key_gpt_variants_get_distinct_short_buttons(self):
         from app.bot.main import catalog_keyboard
@@ -270,6 +555,7 @@ class BotTests(unittest.TestCase):
         self.assertNotIn("/product 1", text)
         self.assertIn("Akses satu bulan.", product_text(rows, 1))
         self.assertIn("Rp245.000 per unit", product_text(rows, 1))
+        self.assertNotIn("Diperbarui:", product_text(rows, 1))
 
     def test_product_detail_uses_only_approved_rows(self):
         rows = [{"display_name": "ChatGPT Team", "last_stock": 2,
@@ -280,11 +566,39 @@ class BotTests(unittest.TestCase):
             self.assertNotIn("Redeem code button", response_for("/product 1", "unused", 600))
             self.assertIn("Nomor produk tidak tersedia", response_for("/product 2", "unused", 600))
 
+    def test_product_descriptions_hide_abelstore_promotions(self):
+        from app.bot.main import admin_product_text, visible_product_name
+
+        description = ("Akses GPT selama 30 hari.\n"
+                       "Beli lagi di Abelstore untuk promo.\n"
+                       "• Abel Store GPT\n"
+                       "• Base URL: https://api.abellabrouter.web.id/v1\n"
+                       "Tap the Redeem code button in this bot.")
+        product = {"display_name": "ChatGPT Free", "source_name": "ChatGPT Free",
+                   "last_stock": 2, "display_price_idr": 15100,
+                   "availability": "AVAILABLE", "approval_status": "APPROVED",
+                   "description": description}
+        for rendered in (product_text([product], 1), admin_product_text(product)):
+            self.assertIn("Akses GPT selama 30 hari.", rendered)
+            self.assertIn("api.abellabrouter.web.id/v1", rendered)
+            self.assertNotIn("Abelstore", rendered)
+            self.assertNotIn("Abel Store", rendered)
+            self.assertNotIn("Redeem code button", rendered)
+        self.assertEqual(visible_product_name("AbelStore ChatGPT Free"),
+                         "GPT-Z store ChatGPT Free")
+        self.assertEqual(visible_product_name("ABEL STORE GPT"), "GPT-Z store")
+
+    def test_brand_only_description_uses_fallback(self):
+        product = {"display_name": "ChatGPT Free", "last_stock": 2,
+                   "display_price_idr": 15100, "description": "ABEL_STORE"}
+        self.assertIn("Deskripsi supplier belum tersedia.", product_text([product], 1))
+
     def test_pending_stock_preview_is_admin_only(self):
         rows = [{"source_name": "ChatGPT Legal CDK", "last_stock": 15,
                  "availability": "AVAILABLE", "approval_status": "PENDING",
                  "last_verified_at": datetime.now(timezone.utc)}]
-        with patch("app.bot.main.monitored_products", return_value=rows) as query:
+        with patch("app.bot.main.monitored_products", return_value=rows) as query, \
+             patch("app.bot.main.approved_products", return_value=[]):
             self.assertIn("hanya tersedia untuk admin", response_for("/preview", "unused", 600))
             query.assert_not_called()
             self.assertIn("Ketuk tombol", response_for("/preview", "unused", 600, is_admin=True))
@@ -297,7 +611,7 @@ class BotTests(unittest.TestCase):
                  "last_verified_at": datetime.now(timezone.utc)}]
         with patch("app.bot.main.monitored_products", return_value=rows):
             handle_update(api, {"message": {"chat": {"id": 17, "type": "private"},
-                                            "from": {"id": 17}, "text": "/stock"}},
+                                            "from": {"id": 17}, "text": "/preview"}},
                           "unused", 600, frozenset({17}))
             handle_update(api, {"message": {"chat": {"id": 18, "type": "private"},
                                             "from": {"id": 18}, "text": "/preview"}},
@@ -305,17 +619,34 @@ class BotTests(unittest.TestCase):
         self.assertIn("Ketuk tombol", api.sent[0][1]["text"])
         self.assertIn("hanya tersedia untuk admin", api.sent[1][1]["text"])
 
-    def test_admin_catalog_explains_pending_review(self):
+    def test_admin_catalog_stays_buyer_facing(self):
         rows = [{"source_name": "ChatGPT Legal CDK", "last_stock": 15,
                  "availability": "AVAILABLE", "approval_status": "PENDING",
                  "last_verified_at": datetime.now(timezone.utc)}]
         with patch("app.bot.main.approved_products", return_value=[]), \
              patch("app.bot.main.monitored_products", return_value=rows):
             admin_catalog = response_for("/catalog", "unused", 600, is_admin=True)
-            self.assertIn("menunggu review", admin_catalog)
-            self.assertIn("ChatGPT Legal CDK", admin_catalog)
-            self.assertIn("Preview katalog GPT untuk admin", admin_catalog)
-            self.assertNotIn("ChatGPT Legal CDK", response_for("/catalog", "unused", 600))
+            buyer_catalog = response_for("/catalog", "unused", 600)
+            self.assertEqual(admin_catalog, buyer_catalog)
+            self.assertNotIn("ChatGPT Legal CDK", admin_catalog)
+            self.assertIn("ChatGPT Legal CDK", response_for("/preview", "unused", 600,
+                                                            is_admin=True))
+
+    def test_admin_stock_command_shows_buyer_catalog(self):
+        api = FakeAPI()
+        product = {"source_key": "tg_b51913e5fbe2264e6fc62588",
+                   "display_name": "ChatGPT Free", "last_stock": 2,
+                   "display_price_idr": 15100}
+        with patch("app.bot.main.approved_products", return_value=[product]), \
+             patch("app.bot.main.monitored_products") as preview:
+            handle_update(api, {"message": {"chat": {"id": 17, "type": "private"},
+                                            "from": {"id": 17}, "text": "/stock"}},
+                          "unused", 600, frozenset({17}))
+        preview.assert_not_called()
+        self.assertIn("Stok GPT tersedia", api.sent[0][1]["text"])
+        self.assertNotIn("Monitor stok GPT untuk admin", api.sent[0][1]["text"])
+        self.assertEqual(api.sent[0][1]["reply_markup"]["inline_keyboard"][0][0]
+                         ["callback_data"], "product:tg_b51913e5fbe2264e6fc62588")
 
     def test_monitor_text_has_no_sale_price(self):
         rows = [{"source_name": "ChatGPT Legal CDK", "last_stock": 0,
@@ -324,6 +655,8 @@ class BotTests(unittest.TestCase):
         text = monitor_text(rows)
         self.assertNotIn("Sold Out", text)
         self.assertNotIn("XTR", text)
+        self.assertNotIn("PENDING", text)
+        self.assertNotIn("status review", text)
 
 
 if __name__ == "__main__":
