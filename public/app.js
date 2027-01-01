@@ -11,6 +11,7 @@ const $ = (id) => document.getElementById(id);
 const deliveryDrafts = new Map();
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date = (value) => value ? new Intl.DateTimeFormat('id-ID', {timeZone:'Asia/Jakarta', dateStyle:'medium', timeStyle:'short'}).format(new Date(value)) + ' WIB' : '—';
+const fullDate = (value) => value ? new Intl.DateTimeFormat('id-ID', {timeZone:'Asia/Jakarta', day:'numeric', month:'long', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'}).format(new Date(value)) + ' WIB' : '—';
 const num = (value) => new Intl.NumberFormat('id-ID').format(value ?? 0);
 const money = (value) => value == null ? '—' : 'Rp' + num(value);
 const badge = (label, kind) => `<span class="tag ${kind}">${esc(label)}</span>`;
@@ -19,7 +20,9 @@ async function api(path, options={}) {
   const response = await fetch(path, {cache:'no-store', headers:{'Content-Type':'application/json','X-StockHub-Request':'1'}, ...options});
   if (!response.ok) {
     let body={}; try {body=await response.json()} catch {}
-    throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`);
+    const failure=new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`);
+    failure.status=response.status;
+    throw failure;
   }
   return response.status===204 ? null : response.json();
 }
@@ -94,12 +97,12 @@ function paginationHtml(meta, attribute, noun) {
     (total_pages>1?`<div class="page-controls"><button type="button" class="page-button" data-${attribute}-page="${page-1}" aria-label="Halaman sebelumnya" ${page===1?'disabled':''}>‹</button>${pageButtons}<button type="button" class="page-button" data-${attribute}-page="${page+1}" aria-label="Halaman berikutnya" ${page===total_pages?'disabled':''}>›</button></div>`:'');
 }
 function renderOverviewProducts() {
-  $('overview-table').innerHTML=table(['Produk','Stok','Harga supplier','Harga jual/unit','Terakhir valid','Status','Review'],
+  $('overview-table').innerHTML=table(['Produk','Stok tersedia','Harga supplier','Harga jual/unit','Terakhir valid','Status','Review'],
     state.overviewProducts.map(p=>productRow(p)), 'Belum ada produk. Buka Settings untuk menambah sumber.');
   $('overview-pagination').innerHTML=paginationHtml(state.overviewMeta,'overview','produk');
 }
 function renderInventory() {
-  $('inventory-table').innerHTML=table(['Produk','Stok','Harga supplier','Harga jual/unit','Terakhir valid','Status','Review',''],
+  $('inventory-table').innerHTML=table(['Produk','Stok tersedia','Harga supplier','Harga jual/unit','Terakhir valid','Status','Review',''],
     state.products.map(p=>productRow(p,true)),'Tidak ada produk yang cocok.');
   $('inventory-pagination').innerHTML=paginationHtml(state.inventoryMeta,'inventory','produk');
 }
@@ -109,7 +112,7 @@ function renderRuns() {
 }
 function renderStockHistory() {
   if(!$('stock-history-table'))return;
-  $('stock-history-table').innerHTML=table(['Waktu','Stok','IDR','USD','Status'],
+  $('stock-history-table').innerHTML=table(['Waktu','Stok supplier','IDR','USD','Status'],
     state.stockHistory.map(h=>`<tr><td>${date(h.observed_at)}</td><td>${h.quantity==null?'—':num(h.quantity)}</td><td>${money(h.price_idr)}</td><td>${h.price_usd==null?'—':'$'+esc(h.price_usd)}</td><td>${badge(h.availability,h.availability==='AVAILABLE'?'good':h.availability==='SOLD_OUT'?'bad':'warn')}</td></tr>`),
     'Belum ada riwayat.');
   $('history-pagination').innerHTML=paginationHtml(state.historyMeta,'history','snapshot');
@@ -127,14 +130,18 @@ function requestProof(r) {
   return `<a class="request-proof-open" href="${url}" target="_blank" rel="noopener"><span class="request-proof-frame"><img src="${url}" alt="Bukti transfer #${esc(r.id.slice(0,8))}" loading="lazy"></span><span>Buka gambar ukuran penuh ↗</span></a>`;
 }
 function requestAction(r) {
-  if(r.status==='REJECTED')return `<p class="request-muted">Ditolak ${date(r.rejected_at)}.<br>Alasan: ${esc(r.rejection_reason||'Bukti tidak sesuai')}. Menunggu pembeli mengirim ulang.</p>`;
-  if(r.fulfilled_at)return `<p class="request-muted">Deskripsi dan kredensial terkirim ke buyer ${esc(r.telegram_user_id)} pada ${date(r.fulfilled_at)}.</p>`;
-  if(r.status!=='PAYMENT_REVIEW'&&r.status!=='PAID')return '<p class="request-muted">Menunggu bukti pembayaran.</p>';
-  const draft=deliveryDrafts.get(r.id)||'';
-  return `<form data-fulfill="${esc(r.id)}" class="request-fulfill-form">
-    <label>Deskripsi dan kredensial untuk ${num(r.quantity)} unit<textarea class="input" name="credentials" rows="7" maxlength="3000" required autocomplete="off" spellcheck="false" placeholder="Tulis panduan penggunaan dan seluruh akun, API key, atau detail akses untuk setiap unit">${esc(draft)}</textarea></label>
-    <div class="request-actions"><button class="button" type="submit">${r.status==='PAYMENT_REVIEW'?'ACC & kirim ke pembeli':'Kirim kredensial'}</button>${r.status==='PAYMENT_REVIEW'?`<button class="button reject-button" type="button" data-reject="${esc(r.id)}">Tolak bukti</button>`:''}</div>
-    <small>ACC hanya setelah dana ${money(r.total_idr)} masuk. Seluruh isi kolom ini dikirim ke buyer ${esc(r.telegram_user_id)}.</small>
+  const cancel=`<div class="request-actions"><button class="button secondary" type="button" data-cancel-request="${esc(r.id)}">Batalkan pesanan & kembalikan stok</button></div>`;
+  if(r.status==='REJECTED')return `<p class="request-muted">Ditolak ${date(r.rejected_at)}.<br>Alasan: ${esc(r.rejection_reason||'Bukti tidak sesuai')}. Menunggu pembeli mengirim ulang.</p>${cancel}`;
+  if(r.status!=='PAYMENT_REVIEW'&&r.status!=='PAID')return r.status==='CANCELLED'?'<p class="request-muted">Pesanan dibatalkan.</p>':`<p class="request-muted">Menunggu bukti pembayaran.</p>${cancel}`;
+  const events=r.delivery_events||[];
+  const sent=events.length?`<div class="delivery-history"><strong>Log pengiriman</strong>${events.map(event=>`<details class="delivery-event"><summary>Versi ${event.revision||'lama'} · terkirim ke buyer ${esc(event.recipient_telegram_id)} pada ${fullDate(event.sent_at)} · pesan Telegram #${esc(event.telegram_message_id||'—')}</summary>${event.message?`<pre>${esc(event.message)}</pre>`:'<p class="request-muted">Isi pengiriman lama tidak tersimpan; tanggal dan ID pesan tetap tercatat.</p>'}</details>`).join('')}</div>`
+    :r.fulfilled_at?`<p class="request-muted">Terkirim ke buyer ${esc(r.telegram_user_id)} pada ${fullDate(r.fulfilled_at)}. Isi pengiriman lama tidak tersimpan.</p>`:'';
+  const current=r.fulfilled_at?`<div class="delivery-current"><strong>Kredensial terakhir yang dikirim</strong>${r.latest_credentials!=null?`<pre>${esc(r.latest_credentials)}</pre>`:'<p class="request-muted">Belum tersedia untuk pengiriman sebelum fitur riwayat ini aktif.</p>'}</div>`:'';
+  const draft=deliveryDrafts.has(r.id)?deliveryDrafts.get(r.id):(r.latest_credentials||'');
+  return `${current}${sent}<form data-fulfill="${esc(r.id)}" class="request-fulfill-form">
+    <label>${r.fulfilled_at?'Edit kredensial dan kirim koreksi':'Deskripsi dan kredensial untuk '+num(r.quantity)+' unit'}<textarea class="input" name="credentials" rows="7" maxlength="3000" required autocomplete="off" spellcheck="false" placeholder="Tulis panduan penggunaan dan seluruh detail akses untuk setiap unit">${esc(draft)}</textarea></label>
+    <div class="request-actions"><button class="button" type="submit">${r.fulfilled_at?'Kirim koreksi ke pembeli':r.status==='PAYMENT_REVIEW'?'ACC & kirim ke pembeli':'Kirim kredensial'}</button>${r.status==='PAYMENT_REVIEW'&&!r.fulfilled_at?`<button class="button reject-button" type="button" data-reject="${esc(r.id)}">Tolak bukti</button>`:''}</div>
+    <small>${r.fulfilled_at?'Koreksi akan dikirim sebagai pesan baru dan versi sebelumnya tetap ada di log.':'ACC hanya setelah dana '+money(r.total_idr)+' masuk.'} Isi kolom dikirim ke buyer ${esc(r.telegram_user_id)}.</small>
   </form>`;
 }
 function renderTransactions() {
@@ -244,7 +251,15 @@ async function loadRequests(renderAfter=true) {
 }
 async function loadTransactionDetail(id) {
   const requestId=++transactionDetailRequest;
-  const result=await api(`/v1/admin/purchase-requests/${encodeURIComponent(id)}`);
+  let result;
+  try {result=await api(`/v1/admin/purchase-requests/${encodeURIComponent(id)}`)}
+  catch(e){
+    if(e.status===404&&requestId===transactionDetailRequest&&state.selectedRequestId===id){
+      returnToTransactions('Pesanan kedaluwarsa sudah dihapus dari riwayat.');
+      return;
+    }
+    throw e;
+  }
   if(requestId!==transactionDetailRequest||state.selectedRequestId!==id)return;
   state.selectedRequest=result;
   renderTransactionDetail();
@@ -378,6 +393,27 @@ async function finishTransaction(id, updates, notice) {
   returnToTransactions(notice);
 }
 document.addEventListener('click',async event=>{
+  const button=event.target.closest('[data-cancel-request]');
+  if(!button)return;
+  const item=state.selectedRequest?.id===button.dataset.cancelRequest?state.selectedRequest:null;
+  if(!item)return;
+  const decision=await askAction({badge:'Stok pesanan',title:'Batalkan pesanan?',
+    message:`Pastikan pembeli ${item.telegram_user_id} belum membayar. Pesanan #${item.id.slice(0,8)} dibatalkan dan sisa stok yang dipesan dikembalikan.`,
+    confirmLabel:'Ya, batalkan pesanan',tone:'danger'});
+  if(!decision)return;
+  button.disabled=true;
+  try{
+    await api(`/v1/admin/purchase-requests/${item.id}/cancel`,{method:'POST'});
+    await Promise.all([loadTransactionDetail(item.id),loadRequests(false),loadInventory(false),loadOverviewProducts(false)]);
+    const feedback=$('transaction-detail-content').querySelector('.request-feedback');
+    feedback.textContent='Pesanan dibatalkan dan stok tersedia diperbarui.';
+    feedback.classList.remove('hidden');
+  }catch(e){
+    const feedback=button.closest('.request-card').querySelector('.request-feedback');
+    feedback.textContent=e.message;feedback.classList.remove('hidden');button.disabled=false;
+  }
+});
+document.addEventListener('click',async event=>{
   const button=event.target.closest('[data-reject]');
   if(!button)return;
   const item=state.selectedRequest?.id===button.dataset.reject?state.selectedRequest:null;
@@ -408,21 +444,27 @@ document.addEventListener('submit',async event=>{
   const data=new FormData(form);
   const credentials=data.get('credentials').trim();
   if(!credentials){error('Isi detail atau kredensial produk terlebih dahulu.');return}
-  const decision=await askAction({badge:'Verifikasi pembayaran',title:'ACC & kirim ke pembeli?',
-    message:`Pastikan dana ${money(item.total_idr)} sudah masuk. Deskripsi dan kredensial untuk ${item.quantity} unit ${item.product_name} akan dikirim ke pembeli ${item.telegram_user_id}.`,
-    confirmLabel:'Ya, ACC & kirim'});
+  const correction=Boolean(item.fulfilled_at);
+  const decision=await askAction({badge:correction?'Koreksi pengiriman':'Verifikasi pembayaran',title:correction?'Kirim koreksi ke pembeli?':'ACC & kirim ke pembeli?',
+    message:correction?`Kredensial versi baru akan dikirim ke buyer ${item.telegram_user_id}. Versi sebelumnya tetap ada di log.`:`Pastikan dana ${money(item.total_idr)} sudah masuk. Deskripsi dan kredensial untuk ${item.quantity} unit ${item.product_name} akan dikirim ke pembeli ${item.telegram_user_id}.`,
+    confirmLabel:correction?'Ya, kirim koreksi':'Ya, ACC & kirim'});
   if(!decision)return;
   const button=form.querySelector('button[type="submit"]');
   button.disabled=true;
   try {
-    await api(`/v1/admin/purchase-requests/${item.id}/approve-and-deliver`,{method:'POST',body:JSON.stringify({credentials})});
-    deliveryDrafts.delete(item.id);
-    await finishTransaction(item.id,{status:'PAID',fulfilled_at:new Date().toISOString()},
-      `${item.product_name} berhasil di-ACC. Deskripsi dan kredensial sudah dikirim ke pembeli.`);
+    await api(`/v1/admin/purchase-requests/${item.id}/${correction?'correct-delivery':'approve-and-deliver'}`,{method:'POST',body:JSON.stringify({credentials})});
   } catch(e){
     const feedback=form.closest('.request-card').querySelector('.request-feedback');
     feedback.textContent=e.message;feedback.classList.remove('hidden');button.disabled=false;
+    return;
   }
+  deliveryDrafts.delete(item.id);
+  try {
+    await Promise.all([loadTransactionDetail(item.id),loadRequests(false)]);
+    const feedback=$('transaction-detail-content').querySelector('.request-feedback');
+    feedback.textContent=correction?'Koreksi terkirim dan dicatat dalam log.':'Pembayaran di-ACC; kredensial terkirim dan dicatat dalam log.';
+    feedback.classList.remove('hidden');
+  }catch(e){error('Pesan terkirim, tetapi detail gagal diperbarui. Segarkan halaman; jangan kirim ulang. '+e.message)}
 });
 let searchTimer;
 $('search').addEventListener('input',()=>{

@@ -1,10 +1,13 @@
 """StockHub monitor API. Public access is restricted by the Nginx auth gateway."""
 import base64
+import asyncio
 import binascii
 import hmac
 import json
+import logging
 import os
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -18,13 +21,39 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.parser import description_from_detail, eligible_name, parse_detail
 from app.bot.main import BotAPI, BotAPIError
 from app.pricing import selling_price_idr
+from app.purchase_expiry import PAYMENT_WINDOW_MINUTES, expire_purchase_requests
 from app.telegram_sessions import router as telegram_sessions_router
 
 
-app = FastAPI(title="StockHub Admin API", docs_url=None, redoc_url=None)
-app.include_router(telegram_sessions_router)
 DATABASE_URL = os.environ["DATABASE_URL"]
 STALE_SECONDS = int(os.getenv("SYNC_STALE_SECONDS", "600"))
+LOG = logging.getLogger("stockhub.expiry")
+
+
+async def expire_unpaid_loop():
+    while True:
+        try:
+            await asyncio.to_thread(expire_purchase_requests, DATABASE_URL)
+        except psycopg.Error:
+            LOG.exception("Could not expire unpaid purchase requests")
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(expire_unpaid_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="StockHub Admin API", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.include_router(telegram_sessions_router)
 
 
 @app.middleware("http")
@@ -213,7 +242,7 @@ def _import_observations(conn, supplier_id, observations):
         ).fetchone()
         product_id = source["id"]
         previous = conn.execute(
-            "SELECT availability,last_stock FROM source_products WHERE id=%s FOR UPDATE", (product_id,)
+            "SELECT availability,last_stock,supplier_stock FROM source_products WHERE id=%s FOR UPDATE", (product_id,)
         ).fetchone()
         snapshot = conn.execute(
             """INSERT INTO stock_snapshots(run_id,source_product_id,quantity,price_idr,price_usd,
@@ -223,14 +252,20 @@ def _import_observations(conn, supplier_id, observations):
              parsed.availability, item.source_message_id, observed_at),
         ).fetchone()
         if parsed.valid and parsed.availability != "UNKNOWN":
+            if previous["supplier_stock"] is None or previous["last_stock"] is None:
+                available_stock = parsed.quantity
+            else:
+                supplier_change = parsed.quantity - previous["supplier_stock"]
+                available_stock = max(0, min(parsed.quantity, previous["last_stock"] + supplier_change))
+            available_status = "AVAILABLE" if available_stock > 0 else "SOLD_OUT"
             conn.execute(
-                """UPDATE source_products SET last_stock=%s,last_cost_idr=%s,last_cost_usd=%s,
+                """UPDATE source_products SET last_stock=%s,supplier_stock=%s,last_cost_idr=%s,last_cost_usd=%s,
                    availability=%s,last_verified_at=%s,last_seen_at=%s,
                    description=CASE WHEN %s::text='AVAILABLE' THEN %s ELSE COALESCE(%s,description) END,
                    description_verified_at=CASE WHEN %s::text IS NOT NULL THEN %s
                      WHEN %s::text='AVAILABLE' THEN NULL ELSE description_verified_at END
                    WHERE id=%s""",
-                (parsed.quantity, parsed.price_idr, parsed.price_usd, parsed.availability,
+                (available_stock, parsed.quantity, parsed.price_idr, parsed.price_usd, available_status,
                    observed_at, observed_at, parsed.availability, description, description,
                    description, observed_at, parsed.availability, product_id),
             )
@@ -248,11 +283,11 @@ def _import_observations(conn, supplier_id, observations):
               "UPDATE catalog_products SET display_price_idr=%s WHERE source_product_id=%s",
               (sale_price, product_id),
         )
-        if (parsed.valid and parsed.availability == "AVAILABLE" and previous
+        if (parsed.valid and parsed.availability == "AVAILABLE" and available_stock > 0 and previous
                 and previous["availability"] == "SOLD_OUT" and previous["last_stock"] == 0):
             conn.execute(
                 "INSERT INTO restock_events(product_id,snapshot_id,old_qty,new_qty) VALUES (%s,%s,0,%s)",
-                (product_id, snapshot["id"], parsed.quantity),
+                (product_id, snapshot["id"], available_stock),
             )
             alert_count += 1
         parsed_count += 1
@@ -279,7 +314,7 @@ def import_observations(body: ImportIn):
 
 
 PRODUCT_SQL = """SELECT sp.id,sp.source_key,sp.source_name,sp.description,
-           sp.description_verified_at,sp.last_stock,sp.last_cost_idr,
+           sp.description_verified_at,sp.last_stock,sp.supplier_stock,sp.last_cost_idr,
            sp.last_cost_usd,sp.availability,sp.last_verified_at,sp.last_seen_at,
            s.display_name AS supplier,s.telegram_peer_id,cp.id AS catalog_id,
            cp.display_name,cp.approval_status,cp.approval_ref,cp.display_price_idr,
@@ -391,7 +426,7 @@ PURCHASE_REQUEST_SELECT = """SELECT pr.id,pr.telegram_user_id,pr.product_name,
                                  pr.quantity,pr.unit_price_idr,
                                  pr.total_idr,pr.status,pr.created_at,pr.paid_at,pr.payment_reference,
                                  pr.proof_received_at,pr.proof_media_type,pr.approved_by_admin_id,
-                                 pr.fulfilled_at,pr.rejected_at,pr.rejection_reason
+                                 pr.fulfillment_message_id,pr.fulfilled_at,pr.rejected_at,pr.rejection_reason
                           FROM purchase_requests pr
                           JOIN catalog_products cp ON cp.id=pr.catalog_product_id
                           JOIN source_products sp ON sp.id=cp.source_product_id"""
@@ -400,6 +435,7 @@ PURCHASE_REQUEST_SELECT = """SELECT pr.id,pr.telegram_user_id,pr.product_name,
 @app.get("/v1/admin/purchase-requests")
 def purchase_requests(page: int = Query(default=1, ge=1),
                       page_size: int = Query(default=10, ge=1, le=50)):
+    expire_purchase_requests(DATABASE_URL)
     with db() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         total = conn.execute("SELECT count(*) AS total FROM purchase_requests").fetchone()["total"]
@@ -415,10 +451,67 @@ def purchase_requests(page: int = Query(default=1, ge=1),
 
 @app.get("/v1/admin/purchase-requests/{request_id}")
 def purchase_request(request_id: UUID):
+    expire_purchase_requests(DATABASE_URL)
     found = one(PURCHASE_REQUEST_SELECT + " WHERE pr.id=%s", (request_id,))
     if not found:
         raise HTTPException(404, "Permintaan tidak ditemukan")
-    return as_json(found)
+    key = os.getenv("DELIVERY_ENCRYPTION_KEY", "")
+    if not key:
+        raise HTTPException(503, "Kunci riwayat pengiriman belum dikonfigurasi")
+    events = rows(
+        """SELECT id,revision,recipient_telegram_id,telegram_message_id,sent_at,
+                  pgp_sym_decrypt(credentials_encrypted,%s) AS credentials,
+                  pgp_sym_decrypt(message_encrypted,%s) AS message
+           FROM purchase_delivery_events WHERE purchase_request_id=%s
+           ORDER BY revision""", (key, key, request_id),
+    )
+    if found["fulfilled_at"] and not any(
+            item["telegram_message_id"] == found["fulfillment_message_id"] for item in events):
+        events.insert(0, {"id": None, "revision": 0,
+                          "recipient_telegram_id": found["telegram_user_id"],
+                          "telegram_message_id": found["fulfillment_message_id"],
+                          "sent_at": found["fulfilled_at"], "credentials": None,
+                          "message": None, "legacy": True})
+    result = as_json(found)
+    result["delivery_events"] = as_json(events)
+    result["latest_credentials"] = next(
+        (item["credentials"] for item in reversed(events) if item["credentials"] is not None), None)
+    return result
+
+
+@app.post("/v1/admin/purchase-requests/{request_id}/cancel")
+def cancel_purchase_request(request_id: UUID):
+    """Release a checkout reservation only while its payment is unapproved."""
+    with db() as conn:
+        found = conn.execute(
+            """SELECT pr.status,pr.stock_debited,pr.quantity,cp.source_product_id
+               FROM purchase_requests pr JOIN catalog_products cp ON cp.id=pr.catalog_product_id
+               WHERE pr.id=%s FOR UPDATE OF pr""", (request_id,),
+        ).fetchone()
+        if not found:
+            raise HTTPException(404, "Permintaan tidak ditemukan")
+        if found["status"] not in ("QUOTED", "WAITING_PAYMENT", "REJECTED"):
+            raise HTTPException(409, "Pesanan ini tidak dapat dibatalkan")
+        if found["stock_debited"]:
+            source = conn.execute(
+                "SELECT last_stock,supplier_stock,availability FROM source_products WHERE id=%s FOR UPDATE",
+                (found["source_product_id"],),
+            ).fetchone()
+            if source["last_stock"] is not None:
+                restored = source["last_stock"] + found["quantity"]
+                if source["supplier_stock"] is not None:
+                    restored = min(restored, source["supplier_stock"])
+                availability = ("UNKNOWN" if source["availability"] == "UNKNOWN" else
+                                "AVAILABLE" if restored > 0 else "SOLD_OUT")
+                conn.execute(
+                    "UPDATE source_products SET last_stock=%s,availability=%s WHERE id=%s",
+                    (restored, availability, found["source_product_id"]),
+                )
+        conn.execute(
+            "UPDATE purchase_requests SET status='CANCELLED',stock_debited=false WHERE id=%s",
+            (request_id,),
+        )
+    return {"id": str(request_id), "status": "CANCELLED"}
 
 
 @app.get("/v1/admin/purchase-requests/{request_id}/proof")
@@ -432,6 +525,15 @@ def purchase_proof(request_id: UUID):
 
 @app.post("/v1/admin/purchase-requests/{request_id}/approve-and-deliver")
 def approve_and_deliver(request_id: UUID, body: FulfillmentIn):
+    return _send_delivery(request_id, body, correction=False)
+
+
+@app.post("/v1/admin/purchase-requests/{request_id}/correct-delivery")
+def correct_delivery(request_id: UUID, body: FulfillmentIn):
+    return _send_delivery(request_id, body, correction=True)
+
+
+def _send_delivery(request_id: UUID, body: FulfillmentIn, correction: bool):
     credentials = body.credentials.strip()
     if not credentials:
         raise HTTPException(422, "Deskripsi dan kredensial tidak boleh kosong")
@@ -439,6 +541,9 @@ def approve_and_deliver(request_id: UUID, body: FulfillmentIn):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token:
         raise HTTPException(503, "Token bot Telegram belum dikonfigurasi pada layanan API")
+    key = os.getenv("DELIVERY_ENCRYPTION_KEY", "")
+    if not key:
+        raise HTTPException(503, "Kunci riwayat pengiriman belum dikonfigurasi")
     with db() as conn:
         found = conn.execute(
             """SELECT id,telegram_user_id,product_name,quantity,status,
@@ -447,30 +552,60 @@ def approve_and_deliver(request_id: UUID, body: FulfillmentIn):
         ).fetchone()
         if not found:
             raise HTTPException(404, "Permintaan tidak ditemukan")
-        if found["fulfilled_at"] is not None:
+        if correction and (found["fulfilled_at"] is None or found["status"] != "PAID"):
+            raise HTTPException(409, "Koreksi hanya untuk detail yang sudah terkirim")
+        if not correction and found["fulfilled_at"] is not None:
             raise HTTPException(409, "Detail produk sudah dikirim")
-        if found["status"] not in ("PAYMENT_REVIEW", "PAID"):
+        if not correction and found["status"] not in ("PAYMENT_REVIEW", "PAID"):
             raise HTTPException(409, "Pembayaran belum siap diproses")
-        if found["status"] == "PAYMENT_REVIEW" and found["proof_received_at"] is None:
+        if not correction and found["status"] == "PAYMENT_REVIEW" and found["proof_received_at"] is None:
             raise HTTPException(409, "Bukti transfer belum tersedia")
-        message = (f"Detail pembelian #{str(request_id)[:8]}\n"
+        if correction:
+            latest = conn.execute(
+                """SELECT pgp_sym_decrypt(credentials_encrypted,%s) AS credentials
+                   FROM purchase_delivery_events WHERE purchase_request_id=%s
+                   ORDER BY revision DESC LIMIT 1""", (key, request_id),
+            ).fetchone()
+            if latest and latest["credentials"] == credentials:
+                raise HTTPException(409, "Kredensial sama dengan pengiriman terakhir; muat ulang detail transaksi")
+        message = (("Koreksi detail pembelian" if correction else "Detail pembelian")
+                   + f" #{str(request_id)[:8]}\n"
                    f"Produk: {found['product_name']}\n"
                    f"Quantity: {found['quantity']} unit\n\n"
                    + f"Deskripsi dan kredensial:\n{details}")
         if len(message) > 4096:
             raise HTTPException(422, "Detail produk terlalu panjang untuk Telegram")
+        revision = conn.execute(
+            "SELECT COALESCE(MAX(revision),0)+1 AS revision FROM purchase_delivery_events WHERE purchase_request_id=%s",
+            (request_id,),
+        ).fetchone()["revision"]
         try:
             sent = BotAPI(token).call("sendMessage", {"chat_id": found["telegram_user_id"],
                                                     "text": message, "protect_content": True})
         except (BotAPIError, ValueError):
             raise HTTPException(502, "Status pengiriman belum pasti. Periksa chat pembeli sebelum mencoba lagi") from None
-        conn.execute(
-            """UPDATE purchase_requests SET status='PAID',paid_at=COALESCE(paid_at,now()),
-                      payment_reference=COALESCE(payment_reference,%s),
-                      fulfillment_message_id=%s,fulfilled_at=now() WHERE id=%s""",
-            ("DASH-" + str(request_id), sent["message_id"], request_id),
-        )
-    return {"id": str(request_id), "status": "PAID", "delivered": True}
+        telegram_date = sent.get("date")
+        sent_at = (datetime.fromtimestamp(telegram_date, timezone.utc)
+                   if isinstance(telegram_date, int) else now())
+        delivered = conn.execute(
+            """INSERT INTO purchase_delivery_events
+               (purchase_request_id,revision,recipient_telegram_id,telegram_message_id,
+                credentials_encrypted,message_encrypted,sent_at)
+               VALUES (%s,%s,%s,%s,pgp_sym_encrypt(%s,%s),pgp_sym_encrypt(%s,%s),%s)
+               RETURNING sent_at""",
+            (request_id, revision, found["telegram_user_id"], sent["message_id"],
+             credentials, key, message, key, sent_at),
+        ).fetchone()
+        if not correction:
+            conn.execute(
+                """UPDATE purchase_requests SET status='PAID',paid_at=COALESCE(paid_at,now()),
+                          payment_reference=COALESCE(payment_reference,%s),
+                          fulfillment_message_id=%s,fulfilled_at=%s WHERE id=%s""",
+                ("DASH-" + str(request_id), sent["message_id"], delivered["sent_at"], request_id),
+            )
+    return {"id": str(request_id), "status": "PAID", "delivered": True,
+            "revision": revision, "sent_at": as_json(delivered["sent_at"]),
+            "recipient_telegram_id": found["telegram_user_id"]}
 
 
 @app.post("/v1/admin/purchase-requests/{request_id}/reject")
@@ -483,23 +618,27 @@ def reject_payment(request_id: UUID, body: PaymentRejectionIn):
         raise HTTPException(503, "Token bot Telegram belum dikonfigurasi pada layanan API")
     with db() as conn:
         found = conn.execute(
-            """SELECT telegram_user_id,status,proof_received_at
+            """SELECT telegram_user_id,status,proof_received_at,created_at
                FROM purchase_requests WHERE id=%s FOR UPDATE""", (request_id,),
         ).fetchone()
         if not found:
             raise HTTPException(404, "Permintaan tidak ditemukan")
         if found["status"] != "PAYMENT_REVIEW" or found["proof_received_at"] is None:
             raise HTTPException(409, "Hanya bukti yang menunggu verifikasi dapat ditolak")
+        within_deadline = found["created_at"] > now() - timedelta(minutes=PAYMENT_WINDOW_MINUTES)
         message = (f"Bukti pembayaran #{str(request_id)[:8]} ditolak admin.\n"
                    f"Alasan: {reason}\n\n"
-                   "Ketuk Kirim ulang bukti dan unggah bukti transfer yang benar. "
-                   "Pesanan belum dinyatakan lunas.")
+                   + ("Ketuk Kirim ulang bukti dan unggah bukti transfer yang benar. "
+                      "Pesanan belum dinyatakan lunas." if within_deadline else
+                      "Batas pembayaran 30 menit telah lewat. Buat pesanan baru dari /catalog."))
+        reply_markup = ({"inline_keyboard": [[{"text": "Kirim ulang bukti",
+                                               "callback_data": f"paid:{request_id}"}]]}
+                        if within_deadline else None)
         try:
-            BotAPI(token).call("sendMessage", {"chat_id": found["telegram_user_id"],
-                                               "text": message,
-                                               "reply_markup": {"inline_keyboard": [[
-                                                   {"text": "Kirim ulang bukti",
-                                                    "callback_data": f"paid:{request_id}"}]]}})
+            payload = {"chat_id": found["telegram_user_id"], "text": message}
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            BotAPI(token).call("sendMessage", payload)
         except (BotAPIError, ValueError):
             raise HTTPException(502, "Status pemberitahuan belum pasti. Periksa chat pembeli sebelum mencoba lagi") from None
         conn.execute(
@@ -593,12 +732,15 @@ def confirm_qris_payment(request_id: UUID, body: PaymentConfirmationIn):
         raise HTTPException(422, "Referensi pembayaran minimal 3 karakter")
     try:
         with db() as conn:
-            found = conn.execute("SELECT status,proof_received_at FROM purchase_requests WHERE id=%s FOR UPDATE",
+            found = conn.execute("SELECT status,proof_received_at,created_at FROM purchase_requests WHERE id=%s FOR UPDATE",
                                  (request_id,)).fetchone()
             if not found:
                 raise HTTPException(404, "Permintaan tidak ditemukan")
             if found["status"] not in ("WAITING_PAYMENT", "PAYMENT_REVIEW"):
                 raise HTTPException(409, "Hanya pembayaran QRIS yang menunggu verifikasi dapat dikonfirmasi")
+            if (found["status"] == "WAITING_PAYMENT" and
+                    found["created_at"] <= now() - timedelta(minutes=PAYMENT_WINDOW_MINUTES)):
+                raise HTTPException(409, "Batas pembayaran 30 menit telah lewat. Buat pesanan baru")
             if found["proof_received_at"] is not None:
                 raise HTTPException(409, "ACC bukti transfer melalui Telegram admin")
             paid = conn.execute(

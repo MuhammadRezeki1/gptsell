@@ -69,6 +69,14 @@ class RestockIntegrationTests(unittest.TestCase):
             self.assertIsNone(no_description["description_verified_at"])
             self.assertEqual(no_description["display_price_idr"], 18000)
             self.assertTrue(no_description["enabled"])
+            conn.execute("UPDATE source_products SET last_stock=3 WHERE id=%s", (product["id"],))
+            import_detail("Product: GPT Integration Product\nStock: 5\nPrice: Rp8,000")
+            self.assertEqual(conn.execute("SELECT last_stock FROM source_products WHERE id=%s",
+                                          (product["id"],)).fetchone()["last_stock"], 3)
+            import_detail("Product: GPT Integration Product\nStock: 8\nPrice: Rp8,000")
+            self.assertEqual(conn.execute("SELECT last_stock,supplier_stock FROM source_products WHERE id=%s",
+                                          (product["id"],)).fetchone(),
+                             {"last_stock": 6, "supplier_stock": 8})
         finally:
             conn.rollback()
             conn.close()

@@ -20,6 +20,7 @@ CREATE TABLE source_products (
  description_verified_at timestamptz,
  category text NOT NULL DEFAULT 'GPT',
  last_stock integer CHECK(last_stock >= 0),
+ supplier_stock integer CHECK(supplier_stock >= 0),
  last_cost_idr bigint CHECK(last_cost_idr >= 0),
  last_cost_usd numeric(12,2) CHECK(last_cost_usd >= 0),
  availability text NOT NULL DEFAULT 'UNKNOWN' CHECK(availability IN ('AVAILABLE','SOLD_OUT','UNKNOWN')),
@@ -146,6 +147,7 @@ CREATE TABLE purchase_requests (
  quantity integer NOT NULL CHECK(quantity > 0),
  unit_price_idr bigint NOT NULL CHECK(unit_price_idr > 0),
  total_idr bigint NOT NULL CHECK(total_idr = quantity * unit_price_idr),
+ stock_debited boolean NOT NULL DEFAULT false,
  status text NOT NULL DEFAULT 'QUOTED' CHECK(status IN ('QUOTED','WAITING_PAYMENT','PAYMENT_REVIEW','REJECTED','PAID','CANCELLED')),
  created_at timestamptz NOT NULL DEFAULT now(),
  paid_at timestamptz,
@@ -167,6 +169,19 @@ CREATE TABLE purchase_requests (
 );
 CREATE INDEX purchase_requests_created_at ON purchase_requests(created_at DESC);
 CREATE UNIQUE INDEX purchase_requests_payment_reference ON purchase_requests(payment_reference) WHERE payment_reference IS NOT NULL;
+CREATE TABLE purchase_delivery_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ purchase_request_id uuid NOT NULL REFERENCES purchase_requests(id),
+ revision integer NOT NULL CHECK(revision > 0),
+ recipient_telegram_id bigint NOT NULL,
+ telegram_message_id bigint NOT NULL,
+ credentials_encrypted bytea NOT NULL,
+ message_encrypted bytea NOT NULL,
+ sent_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(purchase_request_id,revision),
+ UNIQUE(purchase_request_id,telegram_message_id)
+);
+CREATE INDEX purchase_delivery_events_request_time ON purchase_delivery_events(purchase_request_id,sent_at DESC);
 CREATE TABLE qris_asset (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  media_type text NOT NULL CHECK(media_type IN ('image/png','image/jpeg')),

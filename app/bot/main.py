@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import error, request
 from uuid import UUID
@@ -15,6 +16,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.pricing import MARKUP_IDR
+from app.purchase_expiry import PAYMENT_WINDOW_MINUTES
 
 
 LOG = logging.getLogger("stockhub.bot")
@@ -154,7 +156,8 @@ def approved_products(database_url: str, stale_seconds: int):
     """Show fresh approved GPT products, including verified sold-out stock."""
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         return conn.execute(
-            """SELECT cp.id AS catalog_id, cp.display_name, cp.display_price_idr, sp.source_key, sp.description,
+            """SELECT cp.id AS catalog_id, cp.display_name, cp.display_price_idr, sp.source_key,
+                      sp.source_name,sp.description,
                       sp.last_stock, sp.availability, sp.last_verified_at
                FROM catalog_products cp
                JOIN source_products sp ON sp.id = cp.source_product_id
@@ -168,7 +171,7 @@ def approved_products(database_url: str, stale_seconds: int):
                  AND sp.last_verified_at >= now() - (%s * interval '1 second')
                  AND (SELECT ss.availability FROM stock_snapshots ss
                       WHERE ss.source_product_id = sp.id
-                      ORDER BY ss.observed_at DESC, ss.id DESC LIMIT 1) = sp.availability
+                      ORDER BY ss.observed_at DESC, ss.id DESC LIMIT 1) IN ('AVAILABLE','SOLD_OUT')
                ORDER BY cp.display_name, sp.id""",
             (MARKUP_IDR, stale_seconds),
         ).fetchall()
@@ -189,7 +192,7 @@ def monitored_products(database_url: str, stale_seconds: int):
                  AND sp.last_verified_at >= now() - (%s * interval '1 second')
                  AND (SELECT ss.availability FROM stock_snapshots ss
                       WHERE ss.source_product_id = sp.id
-                      ORDER BY ss.observed_at DESC, ss.id DESC LIMIT 1) = sp.availability
+                      ORDER BY ss.observed_at DESC, ss.id DESC LIMIT 1) IN ('AVAILABLE','SOLD_OUT')
                ORDER BY sp.source_name, sp.id""",
             (stale_seconds,),
         ).fetchall()
@@ -211,15 +214,58 @@ def purchasable(product: dict) -> bool:
             and product.get("display_price_idr") is not None)
 
 
+def product_category(product: dict) -> str:
+    """Classify the supplier's API-key variants independently of display-name edits."""
+    name = (product.get("source_name") or product.get("display_name") or "").strip()
+    return "api" if re.match(r"^(?:API(?:\s+Key)?|(?:ChatGPT|GPT)\s+API)\b", name, re.I) else "account"
+
+
+def category_products(products: list[dict], category: str) -> list[dict]:
+    return [product for product in products if product_category(product) == category]
+
+
+class StockUnavailableError(ValueError):
+    """The stock or price changed before an order could reserve units."""
+
+
 def record_purchase_request(database_url: str, user_id: int, message_id: int,
                             product: dict, quantity: int) -> dict:
-    """Store a price snapshot once per buyer message or callback event; it is not a sale."""
+    """Atomically reserve units and store one price snapshot per buyer event."""
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        existing = conn.execute(
+            """SELECT id,product_name,quantity,unit_price_idr,total_idr,status,created_at
+               FROM purchase_requests WHERE telegram_user_id=%s AND telegram_message_id=%s""",
+            (user_id, message_id),
+        ).fetchone()
+        if existing:
+            if (existing["status"] in ("QUOTED", "WAITING_PAYMENT", "REJECTED") and
+                    existing["created_at"] <= datetime.now(timezone.utc) - timedelta(minutes=PAYMENT_WINDOW_MINUTES)):
+                raise StockUnavailableError("Batas pembayaran 30 menit telah lewat. Pilih produk lagi dari /catalog.")
+            return {**existing, "created": False}
+        source = conn.execute(
+            """SELECT sp.id,sp.last_stock,sp.availability,sp.last_verified_at,
+                      cp.display_price_idr,cp.enabled,cp.approval_status,
+                      s.enabled AS supplier_enabled,s.permission_confirmed
+               FROM catalog_products cp
+               JOIN source_products sp ON sp.id=cp.source_product_id
+               JOIN suppliers s ON s.id=sp.supplier_id
+               WHERE cp.id=%s FOR UPDATE OF sp""",
+            (product["catalog_id"],),
+        ).fetchone()
+        if (not source or not source["enabled"] or source["approval_status"] != "APPROVED"
+                or not source["supplier_enabled"] or not source["permission_confirmed"]
+                or source["availability"] != "AVAILABLE" or source["last_stock"] is None
+                or quantity < 1 or source["last_stock"] < quantity
+                or source["display_price_idr"] != product["display_price_idr"]
+                or source["last_verified_at"] is None
+                or (datetime.now(timezone.utc) - source["last_verified_at"]).total_seconds()
+                   > int(os.getenv("SYNC_STALE_SECONDS", "600"))):
+            raise StockUnavailableError("Stok atau harga berubah. Buka /catalog untuk data terbaru.")
         created = conn.execute(
             """INSERT INTO purchase_requests
                  (telegram_user_id,telegram_message_id,catalog_product_id,product_name,
-                  product_description,quantity,unit_price_idr,total_idr)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                  product_description,quantity,unit_price_idr,total_idr,stock_debited)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,true)
                ON CONFLICT (telegram_user_id,telegram_message_id) DO NOTHING
                RETURNING id,product_name,quantity,unit_price_idr,total_idr,status,created_at""",
             (user_id, message_id, product["catalog_id"],
@@ -228,6 +274,12 @@ def record_purchase_request(database_url: str, user_id: int, message_id: int,
              product["display_price_idr"], quantity * product["display_price_idr"]),
         ).fetchone()
         if created:
+            conn.execute(
+                """UPDATE source_products SET last_stock=last_stock-%s,
+                      availability=CASE WHEN last_stock=%s THEN 'SOLD_OUT' ELSE 'AVAILABLE' END
+                   WHERE id=%s""",
+                (quantity, quantity, source["id"]),
+            )
             return {**created, "created": True}
         existing = conn.execute(
             """SELECT id,product_name,quantity,unit_price_idr,total_idr,status,created_at
@@ -247,7 +299,10 @@ def get_purchase_request(database_url: str, request_id: UUID, user_id: int):
         return conn.execute(
             """SELECT id,catalog_product_id,product_name,quantity,unit_price_idr,total_idr,
                       status,created_at,proof_message_id,proof_media_type,fulfilled_at FROM purchase_requests
-               WHERE id=%s AND telegram_user_id=%s""", (request_id, user_id),
+               WHERE id=%s AND telegram_user_id=%s
+                 AND (status NOT IN ('QUOTED','WAITING_PAYMENT','REJECTED')
+                      OR created_at > now() - (%s * interval '1 minute'))""",
+            (request_id, user_id, PAYMENT_WINDOW_MINUTES),
         ).fetchone()
 
 
@@ -256,8 +311,9 @@ def set_request_status(database_url: str, request_id: UUID, user_id: int,
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         return conn.execute(
             """UPDATE purchase_requests SET status=%s
-               WHERE id=%s AND telegram_user_id=%s AND status=%s RETURNING id""",
-            (to_status, request_id, user_id, from_status),
+               WHERE id=%s AND telegram_user_id=%s AND status=%s
+                 AND created_at > now() - (%s * interval '1 minute') RETURNING id""",
+            (to_status, request_id, user_id, from_status, PAYMENT_WINDOW_MINUTES),
         ).fetchone() is not None
 
 
@@ -271,8 +327,11 @@ def save_payment_proof(database_url: str, request_id: UUID, user_id: int,
                    rejection_reason=NULL
                WHERE id=%s AND telegram_user_id=%s
                  AND status IN ('WAITING_PAYMENT','PAYMENT_REVIEW','REJECTED')
+                 AND (status='PAYMENT_REVIEW'
+                      OR created_at > now() - (%s * interval '1 minute'))
                RETURNING id,product_name,quantity,unit_price_idr,total_idr""",
-            (message_id, media_type, image_data, request_id, user_id),
+            (message_id, media_type, image_data, request_id, user_id,
+             PAYMENT_WINDOW_MINUTES),
         ).fetchone()
 
 
@@ -313,8 +372,11 @@ def buyer_request_text(database_url: str, user_id: int) -> str:
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         items = conn.execute(
             """SELECT id,product_name,quantity,total_idr,status,fulfilled_at FROM purchase_requests
-               WHERE telegram_user_id=%s ORDER BY created_at DESC,id DESC LIMIT 10""",
-            (user_id,),
+               WHERE telegram_user_id=%s
+                 AND (status NOT IN ('QUOTED','WAITING_PAYMENT','REJECTED')
+                      OR created_at > now() - (%s * interval '1 minute'))
+               ORDER BY created_at DESC,id DESC LIMIT 10""",
+            (user_id, PAYMENT_WINDOW_MINUTES),
         ).fetchall()
     if not items:
         return "Belum ada permintaan pembelian. Buka /catalog untuk memilih produk."
@@ -331,11 +393,14 @@ def buyer_request_text(database_url: str, user_id: int) -> str:
 
 def send_qris(api: BotAPI, chat_id: int, purchase: dict, qris: dict) -> None:
     request_id = purchase["id"]
+    expires_at = (purchase["created_at"] + timedelta(minutes=PAYMENT_WINDOW_MINUTES)).astimezone(
+        timezone(timedelta(hours=7)))
     caption = (f"QRIS untuk permintaan #{str(request_id)[:8]}\n"
                f"Produk: {purchase['product_name']}\n"
                f"Quantity: {purchase['quantity']}\n"
                f"Harga/unit: {rupiah(purchase['unit_price_idr'])}\n"
-               f"Total bayar: {rupiah(purchase['total_idr'])}\n\n"
+               f"Total bayar: {rupiah(purchase['total_idr'])}\n"
+               f"Batas pembayaran: {expires_at:%d-%m-%Y %H.%M} WIB (30 menit).\n\n"
                "Bayar sesuai total, lalu ketuk Saya sudah bayar dan kirim screenshot bukti transfer. "
                "Admin akan mencocokkan dana masuk sebelum mengirim detail produk.")
     api.send_photo_bytes(chat_id, bytes(qris["image_data"]), qris["media_type"], caption,
@@ -393,13 +458,22 @@ def checkout_quantity(api: BotAPI, database_url: str, buyer_id: int, request_key
     except psycopg.Error:
         LOG.exception("Quantity request database query failed")
         return "Permintaan belum tersimpan. Coba lagi nanti."
+    except StockUnavailableError as exc:
+        return str(exc)
 
 
-def catalog_text(products: list[dict], stock_only: bool = False, *, page: int = 1) -> str:
+def catalog_text(products: list[dict], stock_only: bool = False, *, page: int = 1,
+                 category: str | None = None) -> str:
     if not products:
+        if category == "api":
+            return "Belum ada produk API GPT yang tersedia saat ini."
+        if category == "account":
+            return "Belum ada akun GPT yang tersedia saat ini."
         return ("Belum ada stok GPT yang Ready saat ini." if stock_only
                 else "Belum ada produk GPT dengan stok terverifikasi untuk ditampilkan.")
-    heading = "📦 Stok GPT tersedia" if stock_only else "📋 Katalog GPT"
+    heading = ("🔑 Katalog API GPT" if category == "api" else
+               "👤 Katalog Akun GPT" if category == "account" else
+               "📦 Stok GPT tersedia" if stock_only else "📋 Katalog GPT")
     items, page, total_pages = page_items(products, page)
     names = [f"{index}. {visible_product_name(product['display_name'])} · {stock_label(product)}" for index, product in
              enumerate(items, (page - 1) * PAGE_SIZE + 1)]
@@ -460,10 +534,18 @@ def admin_product_text(product: dict) -> str:
 
 def menu_keyboard() -> dict:
     return {"inline_keyboard": [
-        [{"text": "📋 Katalog GPT", "callback_data": "catalog"}],
-        [{"text": "📦 Stok tersedia", "callback_data": "stock"}],
+        [{"text": "🔑 Beli API", "callback_data": "catalog_api"}],
+        [{"text": "👤 Beli Akun GPT", "callback_data": "catalog_account"}],
         [{"text": "📋 Pesanan saya", "callback_data": "orders"}],
         [{"text": "ℹ️ Bantuan", "callback_data": "help"}],
+    ]}
+
+
+def category_keyboard() -> dict:
+    return {"inline_keyboard": [
+        [{"text": "🔑 Beli API", "callback_data": "catalog_api"}],
+        [{"text": "👤 Beli Akun GPT", "callback_data": "catalog_account"}],
+        [{"text": "🏠 Menu utama", "callback_data": "menu"}],
     ]}
 
 
@@ -516,7 +598,11 @@ def catalog_keyboard(products: list[dict], *, admin: bool = False,
             short = short[:max(1, limit - 1)].rstrip() + "…"
         rows.append([{"text": f"{index}. {short}{status}",
                       "callback_data": ("admin_product:" if admin else "product:") + key}])
-    rows.append([{"text": "🏠 Menu utama", "callback_data": "menu"}])
+    if view in ("api", "account") and not admin:
+        rows.append([{"text": "⬅️ Kategori", "callback_data": "catalog"},
+                     {"text": "🏠 Menu", "callback_data": "menu"}])
+    else:
+        rows.append([{"text": "🏠 Menu utama", "callback_data": "menu"}])
     if total_pages > 1:
         view = view or ("preview" if admin else "catalog")
         navigation = []
@@ -530,7 +616,8 @@ def catalog_keyboard(products: list[dict], *, admin: bool = False,
 
 
 def detail_keyboard(*, admin: bool = False, available: bool = True,
-                    source_key: str = "", stock: int = 0) -> dict:
+                    source_key: str = "", stock: int = 0,
+                    category: str = "account") -> dict:
     rows = []
     if available and not admin and re.fullmatch(r"tg_[0-9a-f]{24}", source_key):
         presets = [quantity for quantity in QUANTITY_PRESETS if quantity <= stock]
@@ -544,7 +631,7 @@ def detail_keyboard(*, admin: bool = False, available: bool = True,
                           "callback_data": f"allstock:{source_key}:{stock}"}])
     rows.append([{"text": "❌ Batalkan", "callback_data": "cancel"}])
     rows.append([
-        {"text": "⬅️ Kembali", "callback_data": "preview" if admin else "catalog"},
+        {"text": "⬅️ Kembali", "callback_data": "preview" if admin else "catalog_" + category},
         {"text": "🏠 Menu", "callback_data": "menu"},
     ])
     return {"inline_keyboard": rows}
@@ -554,7 +641,8 @@ def send_detail(api: BotAPI, chat_id: int, product: dict, *, admin: bool = False
     detail = admin_product_text(product) if admin else product_text([product], 1)
     key = product.get("source_key", "")
     markup = detail_keyboard(admin=admin, available=purchasable(product),
-                             source_key=key, stock=product.get("last_stock") or 0)
+                             source_key=key, stock=product.get("last_stock") or 0,
+                             category=product_category(product))
     path = (IMAGE_DIR / (key + ".png") if purchasable(product)
             and re.fullmatch(r"tg_[0-9a-f]{24}", key) else None)
     if path and path.is_file():
@@ -590,11 +678,11 @@ def response_for(text: str, database_url: str, stale_seconds: int, *, is_admin: 
     if command in ("/start", "start"):
         return (
             "Selamat datang di GPT-Z Store.\n"
-            "Pilih Katalog GPT atau Stok tersedia, lalu ketuk nama produk untuk melihat stok, harga, dan detail.\n"
+            "Pilih Beli API atau Beli Akun GPT, lalu ketuk produk untuk melihat stok, harga, dan detail.\n"
             "Pilih quantity cepat, custom quantity, atau buy all stock untuk melihat total dan QRIS."
         )
     if command == "/help" or normalized == "bantuan":
-        return ("Perintah: /start, /catalog, /stock, /orders, /help. Pilih produk, tentukan quantity, lalu bayar dengan QRIS."
+        return ("Perintah: /start, /catalog, /api, /akun, /orders, /help. Pilih kategori dan produk, tentukan quantity, lalu bayar dengan QRIS."
                 + (" Admin dapat memakai /preview untuk melihat hasil collect." if is_admin else ""))
     if command == "/orders" or normalized == "pesanan saya":
         return "Gunakan /orders di chat privat untuk melihat status pembelian Anda."
@@ -607,24 +695,17 @@ def response_for(text: str, database_url: str, stale_seconds: int, *, is_admin: 
             LOG.exception("Monitor database query failed")
             return "Stok monitor sementara tidak tersedia. Coba lagi nanti."
     if command == "/product":
-        parts = normalized.split()
-        if len(parts) != 2 or not parts[1].isdecimal():
-            return "Gunakan /product <nomor> dari daftar /catalog."
-        try:
-            return product_text(approved_products(database_url, stale_seconds), int(parts[1]))
-        except psycopg.Error:
-            LOG.exception("Product database query failed")
-            return "Detail produk sementara tidak tersedia. Coba lagi nanti."
+        return "Pilih produk melalui tombol di /api atau /akun agar kategorinya sesuai."
     if command in ("/catalog", "/stock") or normalized in ("katalog gpt", "stok"):
+        return "Pilih kategori produk: API GPT atau akun GPT. Stok terlihat pada setiap produk."
+    if command in ("/api", "/akun") or normalized in ("beli api", "beli akun gpt"):
         try:
             products = approved_products(database_url, stale_seconds)
         except psycopg.Error:
             LOG.exception("Catalog database query failed")
             return "Katalog sementara tidak tersedia. Coba lagi nanti."
-        stock_only = command == "/stock" or normalized == "stok"
-        if stock_only:
-            products = [product for product in products if purchasable(product)]
-        return catalog_text(products, stock_only=stock_only)
+        category = "api" if command == "/api" or normalized == "beli api" else "account"
+        return catalog_text(category_products(products, category), category=category)
     return "Perintah tidak dikenali. Ketik /help untuk melihat menu."
 
 
@@ -666,7 +747,8 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
                     purchase = save_payment_proof(database_url, request_id, sender_id,
                                                   message["message_id"], media_type, image_data)
                     if not purchase:
-                        answer = "Permintaan ini tidak menunggu bukti. Buka /orders untuk status terbaru."
+                        answer = ("Pesanan tidak menerima bukti lagi; mungkin sudah kedaluwarsa "
+                                  "setelah 30 menit. Pilih produk lagi dari /catalog.")
                     else:
                         answer = (f"Bukti untuk #{str(request_id)[:8]} masuk ke dashboard admin. "
                                   "Status: menunggu proses verifikasi dan detail produk.")
@@ -723,7 +805,7 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
         api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
         if action == "page_noop":
             return
-        page_match = re.fullmatch(r"(catalog|stock|preview)_page:([1-9][0-9]{0,2})", action)
+        page_match = re.fullmatch(r"(api|account|catalog|stock|preview)_page:([1-9][0-9]{0,2})", action)
         if page_match:
             view, number = page_match.groups()
             if view == "preview" and not is_admin:
@@ -800,7 +882,8 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
             try:
                 purchase = get_purchase_request(database_url, request_id, sender_id)
                 if not purchase:
-                    answer = "Permintaan tidak ditemukan. Buka /orders untuk status terbaru."
+                    answer = ("Pesanan tidak ditemukan atau sudah kedaluwarsa setelah 30 menit. "
+                              "Pilih produk lagi dari /catalog.")
                 elif verb == "pay":
                     qris = get_qris_asset(database_url)
                     if not qris:
@@ -851,6 +934,8 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
                                      "reply_markup": menu_keyboard()})
             return
         text = {"menu": "/start", "catalog": "/catalog", "stock": "/stock",
+                "api": "/api", "account": "/akun",
+                "catalog_api": "/api", "catalog_account": "/akun",
                 "preview": "/preview", "help": "/help", "orders": "/orders"}.get(action)
         if action.startswith("admin_product:"):
             if not is_admin:
@@ -901,23 +986,10 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
     normalized = text.strip().lower().split(maxsplit=1)
     command = normalized[0].split("@", 1)[0] if normalized else ""
     if command == "/product":
-        if len(normalized) != 2 or not normalized[1].isdecimal():
-            answer = "Gunakan /product <nomor> dari daftar /catalog."
-        else:
-            try:
-                products = approved_products(database_url, stale_seconds)
-                number = int(normalized[1])
-                if 1 <= number <= len(products):
-                    send_detail(api, chat["id"], products[number - 1])
-                    return
-                answer = "Nomor produk tidak tersedia. Buka /catalog untuk daftar terbaru."
-            except psycopg.Error:
-                LOG.exception("Product database query failed")
-                answer = "Detail produk sementara tidak tersedia. Coba lagi nanti."
-        markup = detail_keyboard(available=False)
-    elif command in ("/catalog", "/stock", "/preview") or text.strip().lower() in ("katalog gpt", "stok"):
+        answer = response_for(text, database_url, stale_seconds)
+        markup = category_keyboard()
+    elif command in ("/catalog", "/stock", "/api", "/akun", "/preview") or text.strip().lower() in ("katalog gpt", "stok", "beli api", "beli akun gpt"):
         try:
-            stock_only = command == "/stock" or text.strip().lower() == "stok"
             if command == "/preview" and not is_admin:
                 answer = "Perintah ini hanya tersedia untuk admin."
                 markup = menu_keyboard()
@@ -925,13 +997,15 @@ def handle_update(api: BotAPI, update: dict, database_url: str, stale_seconds: i
                 products = monitored_products(database_url, stale_seconds)
                 answer = monitor_text(products, page=page)
                 markup = catalog_keyboard(products, admin=True, page=page, view="preview")
+            elif command in ("/catalog", "/stock") or text.strip().lower() in ("katalog gpt", "stok"):
+                answer = response_for(text, database_url, stale_seconds)
+                markup = category_keyboard()
             else:
                 products = approved_products(database_url, stale_seconds)
-                if stock_only:
-                    products = [product for product in products if purchasable(product)]
-                answer = catalog_text(products, stock_only=stock_only, page=page)
-                markup = catalog_keyboard(products, page=page,
-                                          view="stock" if stock_only else "catalog")
+                category = "api" if command == "/api" or text.strip().lower() == "beli api" else "account"
+                products = category_products(products, category)
+                answer = catalog_text(products, page=page, category=category)
+                markup = catalog_keyboard(products, page=page, view=category)
         except psycopg.Error:
             LOG.exception("Catalog database query failed")
             answer = "Katalog sementara tidak tersedia. Coba lagi nanti."
@@ -982,8 +1056,9 @@ def run() -> None:
     try:
         api.call("setMyCommands", {"commands": [
             {"command": "start", "description": "Buka menu GPT-Z Store"},
-            {"command": "catalog", "description": "Lihat katalog GPT"},
-            {"command": "stock", "description": "Cek stok GPT"},
+            {"command": "catalog", "description": "Pilih kategori katalog GPT"},
+            {"command": "api", "description": "Beli API GPT"},
+            {"command": "akun", "description": "Beli akun GPT"},
             {"command": "orders", "description": "Status pesanan saya"},
             {"command": "help", "description": "Bantuan penggunaan bot"},
         ]})
