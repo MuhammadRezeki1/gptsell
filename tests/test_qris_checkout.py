@@ -183,6 +183,7 @@ class QrisCheckoutTests(unittest.TestCase):
                 self.assertTrue(delivered["delivered"])
                 self.assertEqual(bot.return_value.call.call_args.args[1]["chat_id"], buyer_id)
                 self.assertIn("Unit 2: B", bot.return_value.call.call_args.args[1]["text"])
+                self.assertTrue(bot.return_value.call.call_args.args[1]["protect_content"])
                 self.assertIn("Deskripsi dan kredensial:\nAkses dua unit\nUnit 1: A\nUnit 2: B",
                               bot.return_value.call.call_args.args[1]["text"])
                 with self.assertRaises(HTTPException) as duplicate:

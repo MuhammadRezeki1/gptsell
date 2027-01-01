@@ -32,6 +32,30 @@ BOT_DESCRIPTION = (
 BOT_SHORT_DESCRIPTION = "Katalog GPT, stok, QRIS, dan status pesanan untuk pembeli."
 
 
+class UpdateLimiter:
+    """Bound bursts from one Telegram user without retaining message contents."""
+
+    def __init__(self, limit: int = 20, window_seconds: int = 30):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._windows: dict[int, tuple[float, int]] = {}
+
+    def allow(self, user_id: int | None, current_time: float | None = None) -> bool:
+        if not isinstance(user_id, int) or user_id <= 0:
+            return False
+        current_time = time.monotonic() if current_time is None else current_time
+        start, count = self._windows.get(user_id, (current_time, 0))
+        if current_time - start >= self.window_seconds:
+            start, count = current_time, 0
+        if user_id not in self._windows and len(self._windows) >= 20_000:
+            self._windows = {key: value for key, value in self._windows.items()
+                             if current_time - value[0] < self.window_seconds}
+            if len(self._windows) >= 20_000:
+                self._windows.pop(next(iter(self._windows)))
+        self._windows[user_id] = (start, count + 1)
+        return count < self.limit
+
+
 def rupiah(value: int) -> str:
     return "Rp" + f"{value:,}".replace(",", ".")
 
@@ -966,6 +990,7 @@ def run() -> None:
     except BotAPIError as exc:
         LOG.warning("Could not update Telegram command menu: %s", exc)
     offset = None
+    limiter = UpdateLimiter()
     while True:
         try:
             poll_request = {"timeout": POLL_SECONDS, "allowed_updates": ["message", "callback_query"]}
@@ -977,7 +1002,12 @@ def run() -> None:
                 timeout=POLL_SECONDS + 10,
             )
             for update in updates:
-                handle_update(api, update, database_url, stale_seconds, admin_user_ids)
+                callback = update.get("callback_query") or {}
+                message = update.get("message") or {}
+                sender = callback.get("from") if callback else message.get("from")
+                user_id = (sender or {}).get("id")
+                if limiter.allow(user_id):
+                    handle_update(api, update, database_url, stale_seconds, admin_user_ids)
                 offset = update["update_id"] + 1
         except BotAPIError as exc:
             if exc.status in (401, 403, 409):

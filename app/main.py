@@ -1,6 +1,7 @@
 """StockHub monitor API. Public access is restricted by the Nginx auth gateway."""
 import base64
 import binascii
+import hmac
 import json
 import os
 from datetime import datetime, timezone
@@ -28,7 +29,12 @@ STALE_SECONDS = int(os.getenv("SYNC_STALE_SECONDS", "600"))
 
 @app.middleware("http")
 async def require_csrf_header(request: Request, call_next):
-    """Reject browser cross-site writes while HTTP Basic Auth is in use."""
+    """Require the private gateway token and reject cross-site writes."""
+    if request.url.path.startswith("/v1/admin/"):
+        expected = os.getenv("ADMIN_API_TOKEN", "")
+        supplied = request.headers.get("x-stockhub-internal-token", "")
+        if not expected or not hmac.compare_digest(supplied, expected):
+            return JSONResponse(status_code=403, content={"detail": "admin gateway required"})
     if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
         if request.headers.get("x-stockhub-request") != "1":
             return JSONResponse(status_code=403, content={"detail": "request header required"})
@@ -455,7 +461,7 @@ def approve_and_deliver(request_id: UUID, body: FulfillmentIn):
             raise HTTPException(422, "Detail produk terlalu panjang untuk Telegram")
         try:
             sent = BotAPI(token).call("sendMessage", {"chat_id": found["telegram_user_id"],
-                                                    "text": message})
+                                                    "text": message, "protect_content": True})
         except (BotAPIError, ValueError):
             raise HTTPException(502, "Status pengiriman belum pasti. Periksa chat pembeli sebelum mencoba lagi") from None
         conn.execute(

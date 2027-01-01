@@ -32,8 +32,10 @@ PRODUCT_LINE = re.compile(r"^\s*[^\w\n]{0,4}\s*Product\s*:\s*(.*?)\s*$", re.I | 
 
 def api_call(path: str, payload: dict | None = None):
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
+    token = os.environ["ADMIN_API_TOKEN"]
     req = request.Request(API_URL + path, data=body,
-                          headers={"Content-Type": "application/json", "X-StockHub-Request": "1"})
+                          headers={"Content-Type": "application/json", "X-StockHub-Request": "1",
+                                   "X-StockHub-Internal-Token": token})
     with request.urlopen(req, timeout=20) as response:
         return json.load(response)
 

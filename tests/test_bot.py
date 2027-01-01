@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from app.bot.main import BotAPI, approved_products, catalog_text, handle_update, monitor_text, product_text, response_for, short_product_label
+from app.bot.main import BotAPI, UpdateLimiter, approved_products, catalog_text, handle_update, monitor_text, product_text, response_for, short_product_label
 from app.pricing import MARKUP_IDR
 
 
@@ -31,6 +31,15 @@ class FakeAPI:
 
 
 class BotTests(unittest.TestCase):
+    def test_update_limiter_bounds_bursts_per_user(self):
+        limiter = UpdateLimiter(limit=2, window_seconds=30)
+        self.assertFalse(limiter.allow(None, 0))
+        self.assertTrue(limiter.allow(17, 0))
+        self.assertTrue(limiter.allow(17, 1))
+        self.assertFalse(limiter.allow(17, 2))
+        self.assertTrue(limiter.allow(18, 2))
+        self.assertTrue(limiter.allow(17, 31))
+
     def test_buyer_catalog_query_binds_markup_before_freshness(self):
         with patch("app.bot.main.psycopg.connect") as connect:
             connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = []

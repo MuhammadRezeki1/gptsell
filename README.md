@@ -2,7 +2,7 @@
 
 ## Implementasi lokal yang tersedia
 
-Repo ini sekarang memiliki aplikasi **monitor stok** yang bisa dijalankan dengan Docker Compose: PostgreSQL, FastAPI, dan dashboard statis yang dilayani Nginx. Halaman dan API admin dilindungi HTTP Basic Auth. Nginx hanya bind ke `127.0.0.1:8097`, sehingga belum menjadi situs internet publik. Folder `public/` berisi berkas dashboard yang dapat diserahkan atau dipasang di server Anda.
+Repo ini sekarang memiliki aplikasi **monitor stok** yang bisa dijalankan dengan Docker Compose: PostgreSQL, FastAPI, dan dashboard statis yang dilayani Nginx. Halaman admin dilindungi HTTP Basic Auth; API admin juga memerlukan token internal yang hanya disuntikkan oleh Nginx atau dikirim oleh collector. `scripts/init-local.ps1` membuat token itu di `.env` lokal, termasuk saat kredensial lama sudah ada. Nginx hanya bind ke `127.0.0.1:8097`, sehingga belum menjadi situs internet publik. Label **System Online Secure** menandakan dashboard berhasil memuat API lokal dengan pengamanan ini; untuk akses internet tetap perlu HTTPS di depan Nginx. Folder `public/` berisi berkas dashboard yang dapat diserahkan atau dipasang di server Anda.
 
 Fungsi yang berjalan: tambah supplier dengan peer ID dan konfirmasi izin, impor metadata katalog secara manual, parser stok/harga deterministik, snapshot PostgreSQL, label fresh/stale/unknown, alert restock 0→positif, ringkasan dashboard, riwayat, serta review katalog. Bot menerima quantity untuk produk yang tersedia, mencatat permintaan dan mengirim log ke admin. Menu Riwayat transaksi memisahkan permintaan dari penjualan yang benar-benar terverifikasi. Tidak ada data contoh dalam dashboard atau database lokal. QRIS baru dapat digunakan setelah gambarnya diunggah admin.
 

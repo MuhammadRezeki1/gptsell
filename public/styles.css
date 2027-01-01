@@ -79,6 +79,8 @@ td{color:#e1d9e8;border-color:rgba(234,214,247,.09)}
 .sidebar.collapsed .sidebar-toggle svg{transform:scaleX(-1)}
 .sidebar.collapsed .nav{justify-content:center;padding:11px 0}
 .sidebar.collapsed .side-foot{justify-content:center;padding-left:0;padding-right:0}
+.side-foot.offline .status-dot{background:#e6a16b;box-shadow:none}
+.pill.offline{color:#f4c7a7;border-color:#8b5f48}
 @media(min-width:761px){.sidebar:not(.collapsed){width:240px}}
 @media(max-width:760px){
   .sidebar-head{margin-bottom:12px}

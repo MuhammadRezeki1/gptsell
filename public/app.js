@@ -159,8 +159,10 @@ function renderTransactionDetail() {
 }
 function render() {
   const o=state.overview;
-  $('mode-pill').textContent=o.mode==='development'?'● Mode pengembangan':'● Produksi';
-  $('checkout-status').textContent=state.qris.configured?'QRIS aktif':'QRIS belum diunggah';
+  $('mode-pill').textContent='● System Online Secure';
+  $('checkout-status').textContent='Online Secure';
+  $('mode-pill').classList.remove('offline');
+  $('system-status').classList.remove('offline');
   $('metric-stock').textContent=num(o.known_fresh_stock);
   $('metric-available').textContent=num(o.available_variants);
   $('metric-soldout').textContent=num(o.sold_out_variants);
@@ -270,7 +272,13 @@ async function refresh() {
     if(state.selectedRequestId)await loadTransactionDetail(state.selectedRequestId);
     await refreshTelegram();
     lastRefreshAt=Date.now();
-  } catch(e) {error('Gagal memuat data: '+e.message)}
+  } catch(e) {
+    error('Gagal memuat data: '+e.message);
+    $('mode-pill').textContent='● System Offline';
+    $('checkout-status').textContent='Offline';
+    $('mode-pill').classList.add('offline');
+    $('system-status').classList.add('offline');
+  }
 }
 let lastRefreshAt=0;
 function updateOpenProductDetail() {

@@ -6,6 +6,8 @@ The monitor-only implementation now exists in this repository. From PowerShell, 
 
 The local endpoint binds only to loopback. For an internet deployment, supply a real domain and TLS certificate, place the auth gateway behind HTTPS, configure backups and restore checks, and follow the release gates in `TEST_PLAN.md`. Never publish `.env`, `.htpasswd`, `.admin-credentials`, database volume, or Telegram session.
 
+The admin API requires `ADMIN_API_TOKEN` in addition to Nginx Basic Auth. Run `scripts/init-local.ps1` once on an existing installation to add a random token to the ignored `.env`, then recreate `api`, `nginx`, and `collector`. Nginx renders `nginx/default.conf.template` at startup and injects the token into proxied admin requests. The collector sends the same token for its internal supplier import. Do not expose the API container port directly. The bot limits bursts per Telegram user, and buyer credential messages use Telegram's protected-content option.
+
 Existing PostgreSQL volumes require the one-time migration below before rebuilding the API. Fresh volumes already use the updated `DATABASE.sql`.
 
 For dashboard payment review and automatic buyer delivery, apply `migrations/007_dashboard_payment_fulfillment.sql` after migrations 004–006. Apply `migrations/008_payment_rejection.sql` for rejection and resubmission, then rebuild both `api` and `bot`. The API needs the same `TELEGRAM_BOT_TOKEN` as the bot. Back up the database before applying the migration.
